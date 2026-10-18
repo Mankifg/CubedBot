@@ -4,6 +4,7 @@ import importlib.util
 import sys
 import types
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -590,27 +591,150 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         cog.integrated_live_etags = {round_key: 'W/"etag-1"'}
         cog.integrated_live_snapshot_cache = {round_key: cached}
         cog.integrated_live_snapshot_locks = {}
-        cog.integrated_live_request_semaphore = asyncio.Semaphore(1)
         cog._process_integrated_live_achievements = AsyncMock()
-
-        response = AsyncMock()
-        response.status = 304
-        response_context = AsyncMock()
-        response_context.__aenter__.return_value = response
-        session = types.SimpleNamespace(
-            get=Mock(return_value=response_context),
+        cog._integrated_live_get_json = AsyncMock(
+            return_value=(304, None, None),
         )
-        cog._ensure_integrated_live_session = AsyncMock(return_value=session)
 
         await cog._fetch_integrated_live_snapshot(*round_key)
 
         self.assertEqual(
-            session.get.call_args.kwargs["headers"],
+            cog._integrated_live_get_json.await_args.kwargs["headers"],
             {"If-None-Match": 'W/"etag-1"'},
+        )
+        self.assertTrue(
+            cog._integrated_live_get_json.await_args.kwargs[
+                "allow_not_modified"
+            ]
         )
         cog._process_integrated_live_achievements.assert_awaited_once_with(
             round_key,
             cached,
+        )
+
+    async def test_integrated_discovery_reads_every_competition_page(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        legacy_page = [
+            {
+                "id": f"Legacy{i}2026",
+                "name": f"Legacy {i} 2026",
+                "start_date": "2026-10-18",
+                "end_date": "2026-10-18",
+                "scoretaking_software": "wca_live",
+            }
+            for i in range(LIVE_RECORDS.INTEGRATED_LIVE_DISCOVERY_PAGE_SIZE)
+        ]
+        bibinje = {
+            "id": "BibinjeOpen2026",
+            "name": "Bibinje Open 2026",
+            "start_date": "2026-10-17",
+            "end_date": "2026-10-18",
+            "scoretaking_software": "internal",
+        }
+        cog._integrated_live_get_json = AsyncMock(
+            side_effect=[
+                (200, legacy_page, None),
+                (200, [bibinje], None),
+            ]
+        )
+
+        payload = await cog._fetch_integrated_live_competitions(
+            date(2026, 10, 18)
+        )
+        active = LIVE_RECORDS.active_internal_competitions(
+            payload,
+            date(2026, 10, 18),
+        )
+
+        self.assertEqual([competition["id"] for competition in active], [
+            "BibinjeOpen2026",
+        ])
+        calls = cog._integrated_live_get_json.await_args_list
+        self.assertEqual([item.kwargs["params"]["page"] for item in calls], [1, 2])
+        self.assertTrue(all(
+            item.kwargs["params"]["per_page"]
+            == LIVE_RECORDS.INTEGRATED_LIVE_DISCOVERY_PAGE_SIZE
+            for item in calls
+        ))
+
+    async def test_integrated_reconcile_fetches_missing_then_periodic_all(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        competition_id = "BibinjeOpen2026"
+        cog.integrated_live_rounds = {
+            competition_id: {"222-r1": {}, "555-r1": {}},
+        }
+        cog.integrated_live_snapshot_cache = {
+            (competition_id, "222-r1"): [],
+        }
+        cog.integrated_live_reconcile_locks = {}
+        cog.integrated_live_last_full_reconciles = {competition_id: 100}
+        cog._fetch_integrated_live_snapshot = AsyncMock()
+
+        with patch.object(LIVE_RECORDS.time, "monotonic", return_value=200):
+            await cog._reconcile_integrated_live_competition(competition_id)
+
+        cog._fetch_integrated_live_snapshot.assert_awaited_once_with(
+            competition_id,
+            "555-r1",
+        )
+
+        cog._fetch_integrated_live_snapshot.reset_mock()
+        with patch.object(LIVE_RECORDS.time, "monotonic", return_value=2000):
+            await cog._reconcile_integrated_live_competition(competition_id)
+
+        self.assertEqual(
+            cog._fetch_integrated_live_snapshot.await_args_list,
+            [
+                call(competition_id, "222-r1"),
+                call(competition_id, "555-r1"),
+            ],
+        )
+
+    async def test_integrated_requests_retry_once_after_429(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        cog.integrated_live_request_lock = asyncio.Lock()
+        cog.integrated_live_next_request_at = 0.0
+
+        limited = types.SimpleNamespace(
+            status=429,
+            headers={"Retry-After": "0"},
+            raise_for_status=Mock(),
+            json=AsyncMock(),
+        )
+        success = types.SimpleNamespace(
+            status=200,
+            headers={},
+            raise_for_status=Mock(),
+            json=AsyncMock(return_value={"rounds": []}),
+        )
+        limited_context = AsyncMock()
+        limited_context.__aenter__.return_value = limited
+        success_context = AsyncMock()
+        success_context.__aenter__.return_value = success
+        session = types.SimpleNamespace(
+            get=Mock(side_effect=[limited_context, success_context]),
+        )
+        cog._ensure_integrated_live_session = AsyncMock(return_value=session)
+
+        with patch.object(
+            LIVE_RECORDS,
+            "INTEGRATED_LIVE_REQUEST_MIN_INTERVAL_SECONDS",
+            0,
+        ):
+            status, payload, _etag = await cog._integrated_live_get_json(
+                "https://example.test/rounds"
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"rounds": []})
+        self.assertEqual(session.get.call_count, 2)
+        limited.raise_for_status.assert_not_called()
+        success.raise_for_status.assert_called_once_with()
+
+    def test_integrated_429_without_header_waits_past_rate_window(self):
+        self.assertEqual(
+            LIVE_RECORDS.integrated_live_retry_after_seconds({}),
+            61,
         )
 
     async def test_wca_live_rechecks_candidate_after_three_minutes(self):

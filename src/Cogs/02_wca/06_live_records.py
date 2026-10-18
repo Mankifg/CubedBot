@@ -60,9 +60,16 @@ WCA_LIVE_POLL_SECONDS = 300
 WCA_LIVE_CONFIRMATION_SECONDS = 180
 INTEGRATED_LIVE_DISCOVERY_SECONDS = 900
 INTEGRATED_LIVE_SNAPSHOT_SECONDS = 300
+INTEGRATED_LIVE_FULL_RECONCILE_SECONDS = 1800
 INTEGRATED_LIVE_CONFIRMATION_SECONDS = 180
 INTEGRATED_LIVE_BASELINE_SECONDS = 3600
 INTEGRATED_LIVE_GRACE_DAYS = 2
+INTEGRATED_LIVE_DISCOVERY_PAGE_SIZE = 100
+INTEGRATED_LIVE_DISCOVERY_MAX_PAGES = 20
+# WCA public API controllers allow 60 requests/minute. Keep 20% headroom.
+INTEGRATED_LIVE_REQUEST_MIN_INTERVAL_SECONDS = 1.25
+INTEGRATED_LIVE_RATE_LIMIT_FALLBACK_SECONDS = 61
+INTEGRATED_LIVE_REQUEST_ATTEMPTS = 2
 INTEGRATED_LIVE_CONTRACT_ERROR_WINDOW_SECONDS = 3600
 INTEGRATED_LIVE_CONTRACT_ERROR_LIMIT = 3
 RECORD_SOURCE_DEFAULTS = {
@@ -119,6 +126,14 @@ def cubing_china_stream_failure_state(
     warning_failures += 1
     should_warn = warning_failures == 1 or warning_failures % 10 == 0
     return backoff_failures, warning_failures, should_warn
+
+
+def integrated_live_retry_after_seconds(headers):
+    value = headers.get("Retry-After") if hasattr(headers, "get") else None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return INTEGRATED_LIVE_RATE_LIMIT_FALLBACK_SECONDS
 
 WCA_EVENT_NAMES = {
     "222": "2x2x2 Cube",
@@ -1208,7 +1223,10 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self.integrated_live_confirmation_deadline = None
         self.integrated_live_state_lock = asyncio.Lock()
         self.integrated_live_baseline_lock = asyncio.Lock()
-        self.integrated_live_request_semaphore = asyncio.Semaphore(8)
+        self.integrated_live_request_lock = asyncio.Lock()
+        self.integrated_live_next_request_at = 0.0
+        self.integrated_live_reconcile_locks = {}
+        self.integrated_live_last_full_reconciles = {}
         self.integrated_live_official_baselines = {}
         self.integrated_live_slot_baselines = {}
         self.integrated_live_tracked_countries = set()
@@ -1265,12 +1283,60 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         if self.integrated_live_session is None or self.integrated_live_session.closed:
             self.integrated_live_session = aiohttp.ClientSession(headers={
                 "User-Agent": (
-                    "CubedBot/1.5 record-monitor "
+                    "CubedBot/1.5.1 record-monitor "
                     "(+https://github.com/Mankifg/CubedBot)"
                 ),
                 "Accept": "application/json",
             })
         return self.integrated_live_session
+
+    async def _integrated_live_get_json(
+        self,
+        url,
+        *,
+        params=None,
+        headers=None,
+        allow_not_modified=False,
+    ):
+        """Read one public WCA API resource without exceeding its 60/min limit."""
+        session = await self._ensure_integrated_live_session()
+        async with self.integrated_live_request_lock:
+            for attempt in range(INTEGRATED_LIVE_REQUEST_ATTEMPTS):
+                delay = self.integrated_live_next_request_at - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                self.integrated_live_next_request_at = (
+                    time.monotonic()
+                    + INTEGRATED_LIVE_REQUEST_MIN_INTERVAL_SECONDS
+                )
+
+                retry_delay = None
+                async with session.get(
+                    url,
+                    params=params,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as response:
+                    if response.status == 429 and (
+                        attempt + 1 < INTEGRATED_LIVE_REQUEST_ATTEMPTS
+                    ):
+                        retry_delay = integrated_live_retry_after_seconds(
+                            response.headers
+                        )
+                    elif response.status == 304 and allow_not_modified:
+                        return 304, None, response.headers.get("ETag")
+                    else:
+                        response.raise_for_status()
+                        payload = await response.json(content_type=None)
+                        return (
+                            response.status,
+                            payload,
+                            response.headers.get("ETag"),
+                        )
+                if retry_delay is not None:
+                    await asyncio.sleep(retry_delay)
+
+        raise RuntimeError("Integrated WCA Live request retry loop exhausted")
 
     async def _shutdown_integrated_live(self):
         workers = list(self.integrated_live_workers.values())
@@ -1294,6 +1360,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self.integrated_live_etags.clear()
         self.integrated_live_snapshot_cache.clear()
         self.integrated_live_snapshot_locks.clear()
+        self.integrated_live_reconcile_locks.clear()
+        self.integrated_live_last_full_reconciles.clear()
         self.integrated_live_achievements.clear()
         self.integrated_live_snapshot_times.clear()
         self.integrated_live_confirmations.clear()
@@ -1514,24 +1582,39 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         }
         await self._ensure_integrated_live_baselines(targets)
 
-        session = await self._ensure_integrated_live_session()
         today = datetime.now(ZoneInfo("UTC")).date()
-        async with session.get(
-            f"{INTEGRATED_LIVE_API_BASE}/v0/competitions",
-            params={
-                "start": (today - timedelta(days=7)).isoformat(),
-                "end": (today + timedelta(days=1)).isoformat(),
-            },
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as response:
-            response.raise_for_status()
-            payload = await response.json(content_type=None)
+        payload = await self._fetch_integrated_live_competitions(today)
         active = active_internal_competitions(
             payload,
             today,
             grace_days=INTEGRATED_LIVE_GRACE_DAYS,
         )
         await self._sync_integrated_live_workers(active)
+
+    async def _fetch_integrated_live_competitions(self, today):
+        competitions = []
+        url = f"{INTEGRATED_LIVE_API_BASE}/v0/competitions"
+        for page in range(1, INTEGRATED_LIVE_DISCOVERY_MAX_PAGES + 1):
+            _status, payload, _etag = await self._integrated_live_get_json(
+                url,
+                params={
+                    "start": (today - timedelta(days=7)).isoformat(),
+                    "end": (today + timedelta(days=1)).isoformat(),
+                    "page": page,
+                    "per_page": INTEGRATED_LIVE_DISCOVERY_PAGE_SIZE,
+                },
+            )
+            if not isinstance(payload, list):
+                raise IntegratedLiveContractError(
+                    "competition discovery page must be a list"
+                )
+            competitions.extend(payload)
+            if len(payload) < INTEGRATED_LIVE_DISCOVERY_PAGE_SIZE:
+                return competitions
+
+        raise IntegratedLiveContractError(
+            "competition discovery exceeded the pagination safety limit"
+        )
 
     async def _sync_integrated_live_workers(self, competitions):
         if not self._record_source_enabled("wca_integrated"):
@@ -1570,6 +1653,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
 
     def _clear_integrated_live_competition(self, competition_id):
         self.integrated_live_rounds.pop(competition_id, None)
+        self.integrated_live_reconcile_locks.pop(competition_id, None)
+        self.integrated_live_last_full_reconciles.pop(competition_id, None)
         change_event = self.integrated_live_round_change_events.pop(
             competition_id,
             None,
@@ -1608,9 +1693,6 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 connected_at = time.monotonic()
                 try:
                     await self._refresh_integrated_live_rounds(competition_id)
-                    await self._reconcile_integrated_live_competition(
-                        competition_id
-                    )
                     round_ids = tuple(
                         self.integrated_live_rounds.get(competition_id, {})
                     )
@@ -1629,19 +1711,32 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                         )
                     )
                     change_task = self.bot.loop.create_task(change_event.wait())
-                    done, pending = await asyncio.wait(
-                        {stream_task, change_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    if stream_task in done:
-                        await stream_task
-                        raise aiohttp.ClientConnectionError(
-                            "websocket stream closed"
+                    try:
+                        await self._reconcile_integrated_live_competition(
+                            competition_id
                         )
+                        done, _pending = await asyncio.wait(
+                            {stream_task, change_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if stream_task in done:
+                            await stream_task
+                            raise aiohttp.ClientConnectionError(
+                                "websocket stream closed"
+                            )
+                    finally:
+                        pending = [
+                            task
+                            for task in (stream_task, change_task)
+                            if not task.done()
+                        ]
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            await asyncio.gather(
+                                *pending,
+                                return_exceptions=True,
+                            )
                     backoff_failures = 0
                     continue
                 except asyncio.CancelledError:
@@ -1691,14 +1786,10 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 )
 
     async def _refresh_integrated_live_rounds(self, competition_id):
-        session = await self._ensure_integrated_live_session()
-        async with session.get(
+        _status, payload, _etag = await self._integrated_live_get_json(
             f"{INTEGRATED_LIVE_API_BASE}/v1/competitions/"
             f"{quote(competition_id, safe='')}/live/rounds",
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as response:
-            response.raise_for_status()
-            payload = await response.json(content_type=None)
+        )
         rounds = validate_rounds_payload(payload)
         new_rounds = {str(round_data["id"]): round_data for round_data in rounds}
         old_round_ids = set(self.integrated_live_rounds.get(competition_id, {}))
@@ -1721,26 +1812,54 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         return new_rounds
 
     async def _reconcile_integrated_live_competition(self, competition_id):
-        round_ids = tuple(self.integrated_live_rounds.get(competition_id, {}))
-        if not round_ids:
-            return
-        results = await asyncio.gather(
-            *(
-                self._fetch_integrated_live_snapshot(competition_id, round_id)
-                for round_id in round_ids
-            ),
-            return_exceptions=True,
+        reconcile_lock = self.integrated_live_reconcile_locks.setdefault(
+            competition_id,
+            asyncio.Lock(),
         )
-        network_errors = []
-        for result in results:
-            if isinstance(result, asyncio.CancelledError):
-                raise result
-            if isinstance(result, IntegratedLiveContractError):
-                self._note_integrated_live_contract_error(result)
-            elif isinstance(result, Exception):
-                network_errors.append(result)
-        if network_errors:
-            raise network_errors[0]
+        async with reconcile_lock:
+            round_ids = tuple(
+                self.integrated_live_rounds.get(competition_id, {})
+            )
+            if not round_ids:
+                return
+
+            now = time.monotonic()
+            last_full = self.integrated_live_last_full_reconciles.get(
+                competition_id
+            )
+            full_reconcile = (
+                not isinstance(last_full, (int, float))
+                or now - last_full >= INTEGRATED_LIVE_FULL_RECONCILE_SECONDS
+            )
+            if full_reconcile:
+                self.integrated_live_last_full_reconciles[competition_id] = now
+            else:
+                round_ids = tuple(
+                    round_id
+                    for round_id in round_ids
+                    if (competition_id, round_id)
+                    not in self.integrated_live_snapshot_cache
+                )
+
+            network_errors = []
+            for round_id in round_ids:
+                try:
+                    await self._fetch_integrated_live_snapshot(
+                        competition_id,
+                        round_id,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except IntegratedLiveContractError as exc:
+                    self._note_integrated_live_contract_error(exc)
+                except aiohttp.ClientResponseError as exc:
+                    if exc.status == 429:
+                        raise
+                    network_errors.append(exc)
+                except Exception as exc:
+                    network_errors.append(exc)
+            if network_errors:
+                raise network_errors[0]
 
     async def _fetch_integrated_live_snapshot(self, competition_id, round_id):
         round_key = (competition_id, round_id)
@@ -1749,47 +1868,44 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             asyncio.Lock(),
         )
         async with snapshot_lock:
-            session = await self._ensure_integrated_live_session()
             headers = {}
             etag = self.integrated_live_etags.get(round_key)
             if etag:
                 headers["If-None-Match"] = etag
-            async with self.integrated_live_request_semaphore:
-                async with session.get(
+            status, payload, response_etag = (
+                await self._integrated_live_get_json(
                     f"{INTEGRATED_LIVE_API_BASE}/v1/competitions/"
                     f"{quote(competition_id, safe='')}/live/rounds/"
                     f"{quote(round_id, safe='')}",
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=30),
-                ) as response:
-                    if response.status == 304:
-                        cached = self.integrated_live_snapshot_cache.get(round_key)
-                        if cached is None:
-                            raise IntegratedLiveContractError(
-                                f"snapshot {competition_id}/{round_id} returned 304 "
-                                "without a cached representation"
-                            )
-                        achievements = cached
-                    else:
-                        response.raise_for_status()
-                        payload = await response.json(content_type=None)
-                        competition = self.integrated_live_competitions.get(
-                            competition_id
-                        )
-                        achievements = snapshot_to_achievements(
-                            payload,
-                            competition,
-                            WCA_EVENT_NAMES,
-                        )
-                        if payload.get("id") != round_id:
-                            raise IntegratedLiveContractError(
-                                f"snapshot id {payload.get('id')} does not match "
-                                f"requested round {round_id}"
-                            )
-                        response_etag = response.headers.get("ETag")
-                        if response_etag:
-                            self.integrated_live_etags[round_key] = response_etag
-                        self.integrated_live_snapshot_cache[round_key] = achievements
+                    allow_not_modified=True,
+                )
+            )
+            if status == 304:
+                cached = self.integrated_live_snapshot_cache.get(round_key)
+                if cached is None:
+                    raise IntegratedLiveContractError(
+                        f"snapshot {competition_id}/{round_id} returned 304 "
+                        "without a cached representation"
+                    )
+                achievements = cached
+            else:
+                competition = self.integrated_live_competitions.get(
+                    competition_id
+                )
+                achievements = snapshot_to_achievements(
+                    payload,
+                    competition,
+                    WCA_EVENT_NAMES,
+                )
+                if payload.get("id") != round_id:
+                    raise IntegratedLiveContractError(
+                        f"snapshot id {payload.get('id')} does not match "
+                        f"requested round {round_id}"
+                    )
+                if response_etag:
+                    self.integrated_live_etags[round_key] = response_etag
+                self.integrated_live_snapshot_cache[round_key] = achievements
             await self._process_integrated_live_achievements(
                 round_key,
                 achievements,
