@@ -88,11 +88,17 @@ REQUEST_HEADERS = {
 }
 
 
-def cubing_china_stream_failure_state(failures, connected_seconds):
+def cubing_china_stream_failure_state(
+    backoff_failures,
+    warning_failures,
+    connected_seconds,
+):
     if connected_seconds >= 60:
-        return 0, False
-    failures += 1
-    return failures, failures == 1 or failures % 10 == 0
+        return 0, warning_failures, False
+    backoff_failures += 1
+    warning_failures += 1
+    should_warn = warning_failures == 1 or warning_failures % 10 == 0
+    return backoff_failures, warning_failures, should_warn
 
 WCA_EVENT_NAMES = {
     "222": "2x2x2 Cube",
@@ -1380,7 +1386,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         snapshot_task = self.bot.loop.create_task(
             self._cubing_china_snapshot_loop(alias)
         )
-        failures = 0
+        backoff_failures = 0
+        warning_failures = 0
         try:
             while alias in self.cubing_china_competitions:
                 connected_at = time.monotonic()
@@ -1391,16 +1398,24 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    failures, should_warn = cubing_china_stream_failure_state(
-                        failures,
+                    (
+                        backoff_failures,
+                        warning_failures,
+                        should_warn,
+                    ) = cubing_china_stream_failure_state(
+                        backoff_failures,
+                        warning_failures,
                         time.monotonic() - connected_at,
                     )
                     if should_warn:
                         print(
                             f"[WARN] Cubing China live stream reconnect {alias} "
-                            f"after failure {failures}: {exc}"
+                            f"after failure {warning_failures}: {exc}"
                         )
-                    delay = min(60, 2 ** min(max(failures, 1), 5))
+                    delay = min(
+                        60,
+                        2 ** min(max(backoff_failures, 1), 5),
+                    )
                     await asyncio.sleep(delay + random.random())
         finally:
             snapshot_task.cancel()

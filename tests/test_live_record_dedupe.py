@@ -394,21 +394,61 @@ class RecordSourceLinkTests(unittest.TestCase):
 class CubingChinaEventTests(unittest.IsolatedAsyncioTestCase):
     def test_stable_stream_disconnect_reconnects_without_warning(self):
         self.assertEqual(
-            LIVE_RECORDS.cubing_china_stream_failure_state(4, 60),
-            (0, False),
+            LIVE_RECORDS.cubing_china_stream_failure_state(4, 7, 60),
+            (0, 7, False),
         )
 
     def test_short_stream_failures_warn_first_and_every_tenth_time(self):
-        failures = 0
+        backoff_failures = 0
+        warning_failures = 0
         warnings = []
         for _ in range(30):
-            failures, should_warn = (
-                LIVE_RECORDS.cubing_china_stream_failure_state(failures, 10)
+            (
+                backoff_failures,
+                warning_failures,
+                should_warn,
+            ) = LIVE_RECORDS.cubing_china_stream_failure_state(
+                backoff_failures,
+                warning_failures,
+                10,
             )
             if should_warn:
-                warnings.append(failures)
+                warnings.append(warning_failures)
 
         self.assertEqual(warnings, [1, 10, 20, 30])
+
+    def test_stable_connections_reset_backoff_but_not_warning_cadence(self):
+        backoff_failures = 0
+        warning_failures = 0
+        warnings = []
+
+        for _ in range(10):
+            (
+                backoff_failures,
+                warning_failures,
+                should_warn,
+            ) = LIVE_RECORDS.cubing_china_stream_failure_state(
+                backoff_failures,
+                warning_failures,
+                10,
+            )
+            if should_warn:
+                warnings.append(warning_failures)
+
+            (
+                backoff_failures,
+                warning_failures,
+                should_warn,
+            ) = LIVE_RECORDS.cubing_china_stream_failure_state(
+                backoff_failures,
+                warning_failures,
+                60,
+            )
+            self.assertEqual(backoff_failures, 0)
+            self.assertFalse(should_warn)
+
+        self.assertEqual(warning_failures, 10)
+        self.assertEqual(warnings, [1, 10])
 
     async def test_sse_upserts_only_trigger_authoritative_snapshot(self):
         cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
