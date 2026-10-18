@@ -11,7 +11,7 @@ import traceback
 import time
 import unicodedata
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from discord.ext import tasks
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
@@ -25,6 +25,17 @@ from src.cubing_china_records import (
     live_result_to_records,
 )
 from src.guild_access import primary_guild_ids
+from src.integrated_live_records import (
+    INTEGRATED_LIVE_API_BASE,
+    IntegratedLiveContractError,
+    active_internal_competitions,
+    baselines_from_tagged_records,
+    classify_achievements,
+    current_slot_baselines,
+    merge_baselines,
+    snapshot_to_achievements,
+    validate_rounds_payload,
+)
 from src.record_slots import (
     EUROPEAN_ISO2,
     already_delivered,
@@ -47,15 +58,24 @@ CUBING_CHINA_GRACE_DAYS = 2
 CUBING_CHINA_TIMEZONE = ZoneInfo("Asia/Shanghai")
 WCA_LIVE_POLL_SECONDS = 300
 WCA_LIVE_CONFIRMATION_SECONDS = 180
+INTEGRATED_LIVE_DISCOVERY_SECONDS = 900
+INTEGRATED_LIVE_SNAPSHOT_SECONDS = 300
+INTEGRATED_LIVE_CONFIRMATION_SECONDS = 180
+INTEGRATED_LIVE_BASELINE_SECONDS = 3600
+INTEGRATED_LIVE_GRACE_DAYS = 2
+INTEGRATED_LIVE_CONTRACT_ERROR_WINDOW_SECONDS = 3600
+INTEGRATED_LIVE_CONTRACT_ERROR_LIMIT = 3
 RECORD_SOURCE_DEFAULTS = {
     "wca_live": True,
     "cubing_china": True,
     "wca_official": True,
+    "wca_integrated": False,
 }
 RECORD_SOURCE_LABELS = {
     "wca_live": "WCA Live",
     "cubing_china": "Cubing China",
     "wca_official": "WCA Official",
+    "wca_integrated": "Integrated WCA Live",
 }
 RECORD_SOURCE_CONTROL_USER_IDS = {
     697176514676129933,
@@ -889,6 +909,16 @@ def record_competition_url(record, source):
                 f"/live?{query}"
             )
 
+    if source == "wca_integrated":
+        competition_id = competition.get("wcaId") or competition.get("id")
+        round_id = round_obj.get("id")
+        if competition_id and round_id:
+            return (
+                "https://www.worldcubeassociation.org/competitions/"
+                f"{quote(str(competition_id), safe='')}/live/rounds/"
+                f"{quote(str(round_id), safe='')}"
+            )
+
     if source == "wca_official":
         tag = display_tag(record)
         if tag == "WR":
@@ -1163,21 +1193,48 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self.cubing_china_confirmations = {}
         self.cubing_china_round_revisions = {}
         self.cubing_china_viewer_id = secrets.token_hex(16)
+        self.integrated_live_session = None
+        self.integrated_live_competitions = {}
+        self.integrated_live_workers = {}
+        self.integrated_live_rounds = {}
+        self.integrated_live_round_change_events = {}
+        self.integrated_live_etags = {}
+        self.integrated_live_snapshot_cache = {}
+        self.integrated_live_snapshot_locks = {}
+        self.integrated_live_achievements = {}
+        self.integrated_live_snapshot_times = {}
+        self.integrated_live_confirmations = {}
+        self.integrated_live_confirmation_task = None
+        self.integrated_live_confirmation_deadline = None
+        self.integrated_live_state_lock = asyncio.Lock()
+        self.integrated_live_baseline_lock = asyncio.Lock()
+        self.integrated_live_request_semaphore = asyncio.Semaphore(8)
+        self.integrated_live_official_baselines = {}
+        self.integrated_live_slot_baselines = {}
+        self.integrated_live_tracked_countries = set()
+        self.integrated_live_baselines_loaded_at = None
+        self.integrated_live_contract_error_times = []
+        self.integrated_live_pause_reason = None
         self.wca_live_confirmations = {}
         self.wca_live_confirmation_task = None
         self.wca_live_check.start()
         self.wca_official_records_check.start()
+        self.integrated_live_discovery.start()
         if CUBING_CHINA_ENABLED:
             self.cubing_china_discovery.start()
 
     def cog_unload(self):
         self.wca_live_check.cancel()
         self.wca_official_records_check.cancel()
+        self.integrated_live_discovery.cancel()
         if CUBING_CHINA_ENABLED:
             self.cubing_china_discovery.cancel()
         if self.wca_live_confirmation_task is not None:
             self.wca_live_confirmation_task.cancel()
+        if self.integrated_live_confirmation_task is not None:
+            self.integrated_live_confirmation_task.cancel()
         self.bot.loop.create_task(self._shutdown_cubing_china())
+        self.bot.loop.create_task(self._shutdown_integrated_live())
 
     async def _shutdown_cubing_china(self):
         workers = list(self.cubing_china_workers.values())
@@ -1204,24 +1261,75 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             })
         return self.cubing_china_session
 
+    async def _ensure_integrated_live_session(self):
+        if self.integrated_live_session is None or self.integrated_live_session.closed:
+            self.integrated_live_session = aiohttp.ClientSession(headers={
+                "User-Agent": (
+                    "CubedBot/1.5 record-monitor "
+                    "(+https://github.com/Mankifg/CubedBot)"
+                ),
+                "Accept": "application/json",
+            })
+        return self.integrated_live_session
+
+    async def _shutdown_integrated_live(self):
+        workers = list(self.integrated_live_workers.values())
+        self.integrated_live_workers.clear()
+        for worker in workers:
+            worker.cancel()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        confirmation_task = self.integrated_live_confirmation_task
+        self.integrated_live_confirmation_task = None
+        self.integrated_live_confirmation_deadline = None
+        if confirmation_task is not None and confirmation_task is not asyncio.current_task():
+            confirmation_task.cancel()
+            await asyncio.gather(confirmation_task, return_exceptions=True)
+        if self.integrated_live_session is not None:
+            await self.integrated_live_session.close()
+            self.integrated_live_session = None
+        self.integrated_live_competitions.clear()
+        self.integrated_live_rounds.clear()
+        self.integrated_live_round_change_events.clear()
+        self.integrated_live_etags.clear()
+        self.integrated_live_snapshot_cache.clear()
+        self.integrated_live_snapshot_locks.clear()
+        self.integrated_live_achievements.clear()
+        self.integrated_live_snapshot_times.clear()
+        self.integrated_live_confirmations.clear()
+
     def _refresh_record_source_states(self):
         self.record_source_states = load_record_source_states()
         return self.record_source_states
 
     def _record_source_enabled(self, source):
-        enabled = bool(self.record_source_states.get(source, True))
+        enabled = bool(self.record_source_states.get(
+            source,
+            RECORD_SOURCE_DEFAULTS.get(source, True),
+        ))
         if source == "cubing_china" and not CUBING_CHINA_ENABLED:
+            return False
+        if source == "wca_integrated" and getattr(
+            self,
+            "integrated_live_pause_reason",
+            None,
+        ):
             return False
         return enabled
 
     def _record_source_status_text(self):
         lines = []
         for source, label in RECORD_SOURCE_LABELS.items():
-            configured = bool(self.record_source_states.get(source, True))
+            configured = bool(self.record_source_states.get(
+                source,
+                RECORD_SOURCE_DEFAULTS.get(source, True),
+            ))
             effective = self._record_source_enabled(source)
             state = "On" if effective else "Off"
             if source == "cubing_china" and configured and not effective:
                 state += " (environment override)"
+            if source == "wca_integrated" and configured and not effective:
+                state = "On (auto-paused; toggle Off/On to retry)"
             lines.append(f"**{label}:** {state}")
         return "\n".join(lines)
 
@@ -1230,6 +1338,11 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             if source == "cubing_china":
                 if self._record_source_enabled(source):
                     await self._cubing_china_discovery(refresh_states=False)
+                return
+
+            if source == "wca_integrated":
+                if self._record_source_enabled(source):
+                    await self._integrated_live_discovery(refresh_states=False)
                 return
 
             async with self.records_check_lock:
@@ -1289,6 +1402,651 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         finally:
             if self.wca_live_confirmation_task is current_task:
                 self.wca_live_confirmation_task = None
+
+    def _reset_integrated_live_pause(self):
+        self.integrated_live_pause_reason = None
+        self.integrated_live_contract_error_times = []
+
+    def _note_integrated_live_contract_error(self, exc):
+        now = time.monotonic()
+        recent = [
+            seen_at
+            for seen_at in self.integrated_live_contract_error_times
+            if now - seen_at <= INTEGRATED_LIVE_CONTRACT_ERROR_WINDOW_SECONDS
+        ]
+        recent.append(now)
+        self.integrated_live_contract_error_times = recent
+        failure_count = len(recent)
+        if failure_count < INTEGRATED_LIVE_CONTRACT_ERROR_LIMIT:
+            print(
+                "[WARN] Integrated WCA Live API contract mismatch "
+                f"{failure_count}/{INTEGRATED_LIVE_CONTRACT_ERROR_LIMIT}: {exc}"
+            )
+            return
+        if self.integrated_live_pause_reason is not None:
+            return
+
+        self.integrated_live_pause_reason = str(exc)
+        self.integrated_live_confirmations.clear()
+        confirmation_task = self.integrated_live_confirmation_task
+        self.integrated_live_confirmation_task = None
+        self.integrated_live_confirmation_deadline = None
+        if confirmation_task is not None:
+            confirmation_task.cancel()
+        print(
+            "[ERROR] Integrated WCA Live auto-paused after repeated API "
+            f"contract mismatches: {exc}"
+        )
+        self.bot.loop.create_task(self._shutdown_integrated_live())
+
+    def _fetch_integrated_live_official_baselines(self, targets):
+        records = []
+        regions = [("World", "WR"), ("_Europe", "ER")]
+        seen = set(regions)
+        for target in targets:
+            for country_iso2 in target.get("countries", []):
+                country_name = country_name_from_iso2(country_iso2)
+                key = (country_name, "NR")
+                if not country_name or key in seen:
+                    continue
+                seen.add(key)
+                regions.append(key)
+        for region_name, tag in regions:
+            records.extend(fetch_official_records(region_name, tag))
+        return baselines_from_tagged_records(records)
+
+    async def _ensure_integrated_live_baselines(self, targets, force=False):
+        async with self.integrated_live_baseline_lock:
+            now = time.monotonic()
+            loaded_at = self.integrated_live_baselines_loaded_at
+            if (
+                not force
+                and self.integrated_live_official_baselines
+                and isinstance(loaded_at, (int, float))
+                and now - loaded_at < INTEGRATED_LIVE_BASELINE_SECONDS
+            ):
+                return True
+            try:
+                baselines = await asyncio.to_thread(
+                    self._fetch_integrated_live_official_baselines,
+                    targets,
+                )
+            except Exception as exc:
+                print(f"[WARN] Integrated WCA Live baseline refresh failed: {exc}")
+                return bool(self.integrated_live_official_baselines)
+            if not baselines:
+                print(
+                    "[WARN] Integrated WCA Live baseline refresh returned no "
+                    "usable records; candidate detection remains suspended"
+                )
+                return bool(self.integrated_live_official_baselines)
+            self.integrated_live_official_baselines = baselines
+            self.integrated_live_baselines_loaded_at = now
+            return True
+
+    @tasks.loop(seconds=INTEGRATED_LIVE_DISCOVERY_SECONDS)
+    async def integrated_live_discovery(self):
+        try:
+            await self._integrated_live_discovery()
+        except asyncio.CancelledError:
+            raise
+        except IntegratedLiveContractError as exc:
+            self._note_integrated_live_contract_error(exc)
+        except Exception as exc:
+            print(f"[WARN] Integrated WCA Live discovery failed: {exc}")
+
+    async def _integrated_live_discovery(self, refresh_states=True):
+        if refresh_states:
+            self._refresh_record_source_states()
+        if not self._record_source_enabled("wca_integrated"):
+            await self._sync_integrated_live_workers([])
+            return
+
+        targets = load_live_record_targets()
+        if not targets:
+            await self._sync_integrated_live_workers([])
+            return
+        self.integrated_live_tracked_countries = {
+            str(country).upper()
+            for target in targets
+            for country in target.get("countries", [])
+            if isinstance(country, str)
+        }
+        await self._ensure_integrated_live_baselines(targets)
+
+        session = await self._ensure_integrated_live_session()
+        today = datetime.now(ZoneInfo("UTC")).date()
+        async with session.get(
+            f"{INTEGRATED_LIVE_API_BASE}/v0/competitions",
+            params={
+                "start": (today - timedelta(days=7)).isoformat(),
+                "end": (today + timedelta(days=1)).isoformat(),
+            },
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as response:
+            response.raise_for_status()
+            payload = await response.json(content_type=None)
+        active = active_internal_competitions(
+            payload,
+            today,
+            grace_days=INTEGRATED_LIVE_GRACE_DAYS,
+        )
+        await self._sync_integrated_live_workers(active)
+
+    async def _sync_integrated_live_workers(self, competitions):
+        if not self._record_source_enabled("wca_integrated"):
+            competitions = []
+        active_by_id = {
+            str(competition["id"]): competition
+            for competition in competitions
+        }
+        previous_ids = set(self.integrated_live_competitions)
+        active_ids = set(active_by_id)
+        self.integrated_live_competitions = active_by_id
+
+        stopped = []
+        for competition_id in previous_ids - active_ids:
+            worker = self.integrated_live_workers.pop(competition_id, None)
+            if worker is not None:
+                worker.cancel()
+                stopped.append(worker)
+            self._clear_integrated_live_competition(competition_id)
+        if stopped:
+            await asyncio.gather(*stopped, return_exceptions=True)
+
+        for competition_id in active_ids:
+            worker = self.integrated_live_workers.get(competition_id)
+            if worker is None or worker.done():
+                self.integrated_live_workers[competition_id] = (
+                    self.bot.loop.create_task(
+                        self._integrated_live_competition_worker(competition_id)
+                    )
+                )
+        if previous_ids != active_ids:
+            print(
+                "[INFO] Integrated WCA Live record monitor active competitions: "
+                f"{len(active_ids)}"
+            )
+
+    def _clear_integrated_live_competition(self, competition_id):
+        self.integrated_live_rounds.pop(competition_id, None)
+        change_event = self.integrated_live_round_change_events.pop(
+            competition_id,
+            None,
+        )
+        if change_event is not None:
+            change_event.set()
+        for round_key in list(self.integrated_live_achievements):
+            if round_key[0] != competition_id:
+                continue
+            self.integrated_live_achievements.pop(round_key, None)
+            self.integrated_live_snapshot_times.pop(round_key, None)
+            self.integrated_live_etags.pop(round_key, None)
+            self.integrated_live_snapshot_cache.pop(round_key, None)
+            self.integrated_live_snapshot_locks.pop(round_key, None)
+        self._reset_integrated_live_confirmations()
+
+    def _reset_integrated_live_confirmations(self):
+        self.integrated_live_confirmations.clear()
+        confirmation_task = self.integrated_live_confirmation_task
+        self.integrated_live_confirmation_task = None
+        self.integrated_live_confirmation_deadline = None
+        if confirmation_task is not None:
+            confirmation_task.cancel()
+
+    async def _integrated_live_competition_worker(self, competition_id):
+        snapshot_task = self.bot.loop.create_task(
+            self._integrated_live_snapshot_loop(competition_id)
+        )
+        backoff_failures = 0
+        warning_failures = 0
+        try:
+            while (
+                competition_id in self.integrated_live_competitions
+                and self._record_source_enabled("wca_integrated")
+            ):
+                connected_at = time.monotonic()
+                try:
+                    await self._refresh_integrated_live_rounds(competition_id)
+                    await self._reconcile_integrated_live_competition(
+                        competition_id
+                    )
+                    round_ids = tuple(
+                        self.integrated_live_rounds.get(competition_id, {})
+                    )
+                    if not round_ids:
+                        await asyncio.sleep(30)
+                        continue
+                    change_event = self.integrated_live_round_change_events.setdefault(
+                        competition_id,
+                        asyncio.Event(),
+                    )
+                    change_event.clear()
+                    stream_task = self.bot.loop.create_task(
+                        self._consume_integrated_live_stream(
+                            competition_id,
+                            round_ids,
+                        )
+                    )
+                    change_task = self.bot.loop.create_task(change_event.wait())
+                    done, pending = await asyncio.wait(
+                        {stream_task, change_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if stream_task in done:
+                        await stream_task
+                        raise aiohttp.ClientConnectionError(
+                            "websocket stream closed"
+                        )
+                    backoff_failures = 0
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except IntegratedLiveContractError as exc:
+                    self._note_integrated_live_contract_error(exc)
+                    await asyncio.sleep(5)
+                    continue
+                except Exception as exc:
+                    (
+                        backoff_failures,
+                        warning_failures,
+                        should_warn,
+                    ) = cubing_china_stream_failure_state(
+                        backoff_failures,
+                        warning_failures,
+                        time.monotonic() - connected_at,
+                    )
+                    if should_warn:
+                        print(
+                            "[WARN] Integrated WCA Live stream reconnect "
+                            f"{competition_id} after failure "
+                            f"{warning_failures}: {exc}"
+                        )
+                    delay = min(60, 2 ** min(max(backoff_failures, 1), 5))
+                    await asyncio.sleep(delay + random.random())
+        finally:
+            snapshot_task.cancel()
+            await asyncio.gather(snapshot_task, return_exceptions=True)
+
+    async def _integrated_live_snapshot_loop(self, competition_id):
+        while competition_id in self.integrated_live_competitions:
+            await asyncio.sleep(INTEGRATED_LIVE_SNAPSHOT_SECONDS)
+            if not self._record_source_enabled("wca_integrated"):
+                return
+            try:
+                await self._refresh_integrated_live_rounds(competition_id)
+                await self._reconcile_integrated_live_competition(competition_id)
+            except asyncio.CancelledError:
+                raise
+            except IntegratedLiveContractError as exc:
+                self._note_integrated_live_contract_error(exc)
+            except Exception as exc:
+                print(
+                    "[WARN] Integrated WCA Live snapshot reconciliation failed "
+                    f"for {competition_id}: {exc}"
+                )
+
+    async def _refresh_integrated_live_rounds(self, competition_id):
+        session = await self._ensure_integrated_live_session()
+        async with session.get(
+            f"{INTEGRATED_LIVE_API_BASE}/v1/competitions/"
+            f"{quote(competition_id, safe='')}/live/rounds",
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as response:
+            response.raise_for_status()
+            payload = await response.json(content_type=None)
+        rounds = validate_rounds_payload(payload)
+        new_rounds = {str(round_data["id"]): round_data for round_data in rounds}
+        old_round_ids = set(self.integrated_live_rounds.get(competition_id, {}))
+        removed_round_ids = old_round_ids - set(new_rounds)
+        for round_id in removed_round_ids:
+            round_key = (competition_id, round_id)
+            self.integrated_live_achievements.pop(round_key, None)
+            self.integrated_live_snapshot_times.pop(round_key, None)
+            self.integrated_live_etags.pop(round_key, None)
+            self.integrated_live_snapshot_cache.pop(round_key, None)
+            self.integrated_live_snapshot_locks.pop(round_key, None)
+        if removed_round_ids:
+            self._reset_integrated_live_confirmations()
+        self.integrated_live_rounds[competition_id] = new_rounds
+        if old_round_ids and old_round_ids != set(new_rounds):
+            self.integrated_live_round_change_events.setdefault(
+                competition_id,
+                asyncio.Event(),
+            ).set()
+        return new_rounds
+
+    async def _reconcile_integrated_live_competition(self, competition_id):
+        round_ids = tuple(self.integrated_live_rounds.get(competition_id, {}))
+        if not round_ids:
+            return
+        results = await asyncio.gather(
+            *(
+                self._fetch_integrated_live_snapshot(competition_id, round_id)
+                for round_id in round_ids
+            ),
+            return_exceptions=True,
+        )
+        network_errors = []
+        for result in results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, IntegratedLiveContractError):
+                self._note_integrated_live_contract_error(result)
+            elif isinstance(result, Exception):
+                network_errors.append(result)
+        if network_errors:
+            raise network_errors[0]
+
+    async def _fetch_integrated_live_snapshot(self, competition_id, round_id):
+        round_key = (competition_id, round_id)
+        snapshot_lock = self.integrated_live_snapshot_locks.setdefault(
+            round_key,
+            asyncio.Lock(),
+        )
+        async with snapshot_lock:
+            session = await self._ensure_integrated_live_session()
+            headers = {}
+            etag = self.integrated_live_etags.get(round_key)
+            if etag:
+                headers["If-None-Match"] = etag
+            async with self.integrated_live_request_semaphore:
+                async with session.get(
+                    f"{INTEGRATED_LIVE_API_BASE}/v1/competitions/"
+                    f"{quote(competition_id, safe='')}/live/rounds/"
+                    f"{quote(round_id, safe='')}",
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as response:
+                    if response.status == 304:
+                        cached = self.integrated_live_snapshot_cache.get(round_key)
+                        if cached is None:
+                            raise IntegratedLiveContractError(
+                                f"snapshot {competition_id}/{round_id} returned 304 "
+                                "without a cached representation"
+                            )
+                        achievements = cached
+                    else:
+                        response.raise_for_status()
+                        payload = await response.json(content_type=None)
+                        competition = self.integrated_live_competitions.get(
+                            competition_id
+                        )
+                        achievements = snapshot_to_achievements(
+                            payload,
+                            competition,
+                            WCA_EVENT_NAMES,
+                        )
+                        if payload.get("id") != round_id:
+                            raise IntegratedLiveContractError(
+                                f"snapshot id {payload.get('id')} does not match "
+                                f"requested round {round_id}"
+                            )
+                        response_etag = response.headers.get("ETag")
+                        if response_etag:
+                            self.integrated_live_etags[round_key] = response_etag
+                        self.integrated_live_snapshot_cache[round_key] = achievements
+            await self._process_integrated_live_achievements(
+                round_key,
+                achievements,
+            )
+
+    async def _process_integrated_live_achievements(
+        self,
+        round_key,
+        achievements,
+    ):
+        if not self._record_source_enabled("wca_integrated"):
+            return
+        async with self.integrated_live_state_lock:
+            self.integrated_live_achievements[round_key] = achievements
+            self.integrated_live_snapshot_times[round_key] = time.monotonic()
+            all_achievements = [
+                achievement
+                for round_achievements in self.integrated_live_achievements.values()
+                for achievement in round_achievements
+            ]
+            baselines = merge_baselines(
+                self.integrated_live_official_baselines,
+                self.integrated_live_slot_baselines,
+            )
+            records = classify_achievements(
+                all_achievements,
+                baselines,
+                self.integrated_live_tracked_countries,
+            )
+            now = time.monotonic()
+            confirmed_groups, current = reconcile_record_confirmations(
+                records,
+                self.integrated_live_confirmations,
+                now,
+                INTEGRATED_LIVE_CONFIRMATION_SECONDS,
+            )
+            for record_group in grouped_record_batches(records):
+                fingerprint = record_group_confirmation_fingerprint(record_group)
+                metadata = current.get(fingerprint)
+                if not isinstance(metadata, dict):
+                    continue
+                metadata["round_key"] = record_group[0].get(
+                    "_integrated_round_key"
+                )
+            fresh_confirmed = []
+            for record_group in confirmed_groups:
+                fingerprint = record_group_confirmation_fingerprint(record_group)
+                metadata = current.get(fingerprint, {})
+                candidate_round = metadata.get("round_key")
+                first_seen = _confirmation_monotonic(metadata, now)
+                if (
+                    isinstance(candidate_round, tuple)
+                    and self.integrated_live_snapshot_times.get(
+                        candidate_round,
+                        0,
+                    ) >= first_seen + INTEGRATED_LIVE_CONFIRMATION_SECONDS
+                ):
+                    fresh_confirmed.append(record_group)
+            self.integrated_live_confirmations = current
+
+        self._schedule_integrated_live_confirmation()
+        if fresh_confirmed:
+            await self._process_confirmed_integrated_live_records(
+                fresh_confirmed
+            )
+
+    def _schedule_integrated_live_confirmation(self):
+        if not self._record_source_enabled("wca_integrated"):
+            return
+        delay = next_confirmation_delay(
+            self.integrated_live_confirmations,
+            time.monotonic(),
+            INTEGRATED_LIVE_CONFIRMATION_SECONDS,
+        )
+        if delay is None:
+            return
+        deadline = time.monotonic() + delay
+        task = self.integrated_live_confirmation_task
+        if (
+            task is not None
+            and not task.done()
+            and isinstance(self.integrated_live_confirmation_deadline, (int, float))
+            and self.integrated_live_confirmation_deadline <= deadline + 0.05
+        ):
+            return
+        if task is not None:
+            task.cancel()
+        self.integrated_live_confirmation_deadline = deadline
+        self.integrated_live_confirmation_task = self.bot.loop.create_task(
+            self._confirm_integrated_live_after(delay)
+        )
+
+    async def _confirm_integrated_live_after(self, delay):
+        current_task = asyncio.current_task()
+        try:
+            await asyncio.sleep(delay)
+            if self.integrated_live_confirmation_task is current_task:
+                self.integrated_live_confirmation_task = None
+                self.integrated_live_confirmation_deadline = None
+            if not self._record_source_enabled("wca_integrated"):
+                return
+            now = time.monotonic()
+            due_rounds = {
+                tuple(metadata["round_key"])
+                for metadata in self.integrated_live_confirmations.values()
+                if isinstance(metadata, dict)
+                and isinstance(metadata.get("round_key"), tuple)
+                and now - _confirmation_monotonic(metadata, now)
+                >= INTEGRATED_LIVE_CONFIRMATION_SECONDS
+            }
+            await asyncio.gather(
+                *(
+                    self._fetch_integrated_live_snapshot(*round_key)
+                    for round_key in due_rounds
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except IntegratedLiveContractError as exc:
+            self._note_integrated_live_contract_error(exc)
+        except Exception as exc:
+            print(f"[WARN] Integrated WCA Live confirmation failed: {exc}")
+        finally:
+            if self.integrated_live_confirmation_task is current_task:
+                self.integrated_live_confirmation_task = None
+                self.integrated_live_confirmation_deadline = None
+
+    async def _process_confirmed_integrated_live_records(self, confirmed_groups):
+        async with self.records_check_lock:
+            if not self._record_source_enabled("wca_integrated"):
+                return
+            targets = load_live_record_targets()
+            if not targets:
+                return
+            dedupe_row = load_live_record_dedupe_row()
+            target_keys = [
+                str(target.get("key", "")).strip()
+                for target in targets
+                if str(target.get("key", "")).strip()
+            ]
+            dedupe_map = ensure_dedupe_map(dedupe_row, target_keys)
+            pending_map = ensure_pending_map(dedupe_row, target_keys)
+            data = dedupe_row.get("data")
+            if is_slot_storage(data):
+                self.integrated_live_slot_baselines = current_slot_baselines(
+                    ensure_record_slots(data)
+                )
+
+            async with self.integrated_live_state_lock:
+                all_achievements = [
+                    achievement
+                    for round_achievements in self.integrated_live_achievements.values()
+                    for achievement in round_achievements
+                ]
+                current_records = classify_achievements(
+                    all_achievements,
+                    merge_baselines(
+                        self.integrated_live_official_baselines,
+                        self.integrated_live_slot_baselines,
+                    ),
+                    self.integrated_live_tracked_countries,
+                )
+            current_groups = {
+                record_group_confirmation_fingerprint(record_group): record_group
+                for record_group in grouped_record_batches(current_records)
+            }
+            for confirmed_group in confirmed_groups:
+                fingerprint = record_group_confirmation_fingerprint(
+                    confirmed_group
+                )
+                current_group = current_groups.get(fingerprint)
+                if current_group is None:
+                    continue
+                monitors = {
+                    record.get("type"): record.get("_monitor")
+                    for record in confirmed_group
+                }
+                for record in current_group:
+                    monitor = monitors.get(record.get("type"))
+                    if isinstance(monitor, dict):
+                        record["_monitor"] = monitor
+                await self._process_wca_live_records(
+                    current_group,
+                    targets,
+                    dedupe_map,
+                    pending_map,
+                    dedupe_row,
+                    source="wca_integrated",
+                )
+            if is_slot_storage(data):
+                self.integrated_live_slot_baselines = current_slot_baselines(
+                    ensure_record_slots(data)
+                )
+
+    async def _consume_integrated_live_stream(
+        self,
+        competition_id,
+        round_ids,
+    ):
+        session = await self._ensure_integrated_live_session()
+        stream_to_round = {
+            f"results_{competition_id}_{round_id}": round_id
+            for round_id in round_ids
+        }
+        url = "wss://www.worldcubeassociation.org/api/v1/live/cable"
+        async with session.ws_connect(
+            url,
+            protocols=("actioncable-v1-json",),
+            heartbeat=30,
+            receive_timeout=90,
+        ) as websocket:
+            subscribed = False
+            async for message in websocket:
+                if message.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        payload = json.loads(message.data)
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if payload.get("type") == "welcome" and not subscribed:
+                        for stream_name in stream_to_round:
+                            identifier = json.dumps(
+                                {
+                                    "channel": "$pubsub",
+                                    "stream_name": stream_name,
+                                },
+                                separators=(",", ":"),
+                            )
+                            await websocket.send_json({
+                                "command": "subscribe",
+                                "identifier": identifier,
+                            })
+                        subscribed = True
+                        continue
+                    if payload.get("type") in {"ping", "confirm_subscription"}:
+                        continue
+                    if payload.get("type") == "reject_subscription":
+                        raise aiohttp.ClientConnectionError(
+                            "subscription rejected"
+                        )
+                    if "message" not in payload:
+                        continue
+                    try:
+                        identifier = json.loads(payload.get("identifier", "{}"))
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    round_id = stream_to_round.get(identifier.get("stream_name"))
+                    if round_id is not None:
+                        await self._fetch_integrated_live_snapshot(
+                            competition_id,
+                            round_id,
+                        )
+                elif message.type in {
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.ERROR,
+                }:
+                    break
 
     @tasks.loop(hours=2)
     async def cubing_china_discovery(self):
@@ -1878,6 +2636,19 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                         apply_error = exc
                         print(f"[ERROR] Cubing China worker shutdown failed: {exc}")
                         traceback.print_exc()
+                if "wca_integrated" in affected_sources:
+                    if enabled:
+                        self._reset_integrated_live_pause()
+                    else:
+                        try:
+                            await self._shutdown_integrated_live()
+                        except Exception as exc:
+                            apply_error = exc
+                            print(
+                                "[ERROR] Integrated WCA Live worker shutdown "
+                                f"failed: {exc}"
+                            )
+                            traceback.print_exc()
         except Exception as exc:
             print(f"[ERROR] record source setting update failed: {exc}")
             traceback.print_exc()
@@ -1901,8 +2672,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         response = self._record_source_status_text()
         if apply_error is not None:
             response += (
-                "\n\nThe setting was saved, but the existing Cubing China "
-                "workers could not be stopped cleanly."
+                "\n\nThe setting was saved, but existing source workers "
+                "could not be stopped cleanly."
             )
         await ctx.edit(content=response)
 
@@ -2058,6 +2829,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
     @wca_live_check.before_loop
     @wca_official_records_check.before_loop
     @cubing_china_discovery.before_loop
+    @integrated_live_discovery.before_loop
     async def before_send_message(self):
         await self.bot.wait_until_ready()
 

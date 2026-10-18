@@ -5,7 +5,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 
 def load_live_records_module():
@@ -359,6 +359,15 @@ class RecordSourceLinkTests(unittest.TestCase):
             "https://cubing.com/competition/Deqing-Small-Special-2026/live?eventId=333&roundNumber=3",
         )
 
+    def test_integrated_wca_live_links_directly_to_round(self):
+        record = make_record("2023GENG02")
+
+        self.assertEqual(
+            LIVE_RECORDS.record_competition_url(record, "wca_integrated"),
+            "https://www.worldcubeassociation.org/competitions/"
+            "DeqingSmallSpecial2026/live/rounds/11361",
+        )
+
     def test_official_links_to_record_level_page(self):
         world = make_record("2023GENG02", tag="WR")
         europe = make_record("2019TARA09", tag="ER")
@@ -574,6 +583,36 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
             300,
         )
 
+    async def test_integrated_etag_304_revalidates_cached_round(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        round_key = ("IntegratedTest2026", "333-r1")
+        cached = [{"id": "cached"}]
+        cog.integrated_live_etags = {round_key: 'W/"etag-1"'}
+        cog.integrated_live_snapshot_cache = {round_key: cached}
+        cog.integrated_live_snapshot_locks = {}
+        cog.integrated_live_request_semaphore = asyncio.Semaphore(1)
+        cog._process_integrated_live_achievements = AsyncMock()
+
+        response = AsyncMock()
+        response.status = 304
+        response_context = AsyncMock()
+        response_context.__aenter__.return_value = response
+        session = types.SimpleNamespace(
+            get=Mock(return_value=response_context),
+        )
+        cog._ensure_integrated_live_session = AsyncMock(return_value=session)
+
+        await cog._fetch_integrated_live_snapshot(*round_key)
+
+        self.assertEqual(
+            session.get.call_args.kwargs["headers"],
+            {"If-None-Match": 'W/"etag-1"'},
+        )
+        cog._process_integrated_live_achievements.assert_awaited_once_with(
+            round_key,
+            cached,
+        )
+
     async def test_wca_live_rechecks_candidate_after_three_minutes(self):
         cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
         cog.wca_live_confirmations = {}
@@ -608,10 +647,46 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         cog._process_wca_live_records.assert_awaited_once()
         self.assertEqual(cog._fetch_wca_live_records.call_count, 2)
 
-    def test_missing_or_invalid_source_settings_default_to_enabled(self):
+    def test_missing_or_invalid_source_settings_use_per_source_defaults(self):
         self.assertEqual(
             LIVE_RECORDS.normalize_record_source_states({}),
             LIVE_RECORDS.RECORD_SOURCE_DEFAULTS,
+        )
+
+    def test_integrated_source_is_off_when_state_has_not_loaded(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        cog.record_source_states = {}
+        cog.integrated_live_pause_reason = None
+
+        self.assertFalse(cog._record_source_enabled("wca_integrated"))
+
+    def test_integrated_classifier_always_loads_higher_level_baselines(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        with (
+            patch.object(
+                LIVE_RECORDS,
+                "country_name_from_iso2",
+                return_value="Slovenia",
+            ),
+            patch.object(
+                LIVE_RECORDS,
+                "fetch_official_records",
+                return_value=[],
+            ) as fetch_records,
+        ):
+            cog._fetch_integrated_live_official_baselines([{
+                "countries": ["SI"],
+                "include_wr": False,
+                "include_er": False,
+            }])
+
+        self.assertEqual(
+            fetch_records.call_args_list,
+            [
+                call("World", "WR"),
+                call("_Europe", "ER"),
+                call("Slovenia", "NR"),
+            ],
         )
         self.assertEqual(
             LIVE_RECORDS.normalize_record_source_states({
@@ -624,6 +699,7 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
                 "wca_live": False,
                 "cubing_china": True,
                 "wca_official": True,
+                "wca_integrated": False,
             },
         )
 
@@ -645,6 +721,7 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
             "wca_live": False,
             "cubing_china": False,
             "wca_official": True,
+            "wca_integrated": False,
         })
         LIVE_RECORDS.db.save_second_table_idd.assert_called_once_with(row)
 
@@ -665,6 +742,7 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
             "wca_live": True,
             "cubing_china": True,
             "wca_official": True,
+            "wca_integrated": True,
         })
         self.assertEqual(row["data"]["records_targets"], [{"key": "si"}])
         LIVE_RECORDS.db.save_second_table_idd.assert_called_once_with(row)
@@ -690,6 +768,7 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
                 ("WCA Live", "wca_live"),
                 ("Cubing China", "cubing_china"),
                 ("WCA Official", "wca_official"),
+                ("Integrated WCA Live", "wca_integrated"),
             ],
         )
         self.assertEqual(
@@ -702,11 +781,82 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         cog.record_source_states = dict(LIVE_RECORDS.RECORD_SOURCE_DEFAULTS)
         self.assertEqual(
             cog._record_source_status_text(),
-            "**WCA Live:** On\n**Cubing China:** On\n**WCA Official:** On",
+            "**WCA Live:** On\n**Cubing China:** On\n**WCA Official:** On\n"
+            "**Integrated WCA Live:** Off",
         )
 
     def test_recordsources_command_is_removed(self):
         self.assertFalse(hasattr(LIVE_RECORDS.liveRecordsCog, "recordsources"))
+
+    def test_integrated_source_auto_pauses_after_repeated_contract_errors(self):
+        scheduled = []
+
+        def consume_coroutine(coroutine):
+            scheduled.append(coroutine)
+            coroutine.close()
+            return Mock()
+
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        cog.bot = types.SimpleNamespace(
+            loop=types.SimpleNamespace(create_task=consume_coroutine)
+        )
+        cog.integrated_live_contract_error_times = []
+        cog.integrated_live_pause_reason = None
+        cog.integrated_live_confirmations = {}
+        cog.integrated_live_confirmation_task = None
+        cog.integrated_live_confirmation_deadline = None
+
+        with patch.object(
+            LIVE_RECORDS.time,
+            "monotonic",
+            side_effect=[0, 1, 2],
+        ):
+            for _ in range(3):
+                cog._note_integrated_live_contract_error(
+                    LIVE_RECORDS.IntegratedLiveContractError("schema changed")
+                )
+
+        self.assertEqual(cog.integrated_live_pause_reason, "schema changed")
+        self.assertEqual(len(scheduled), 1)
+
+    async def test_integrated_confirmation_requires_fresh_same_round_snapshot(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        cog.record_source_states = {"wca_integrated": True}
+        cog.integrated_live_pause_reason = None
+        cog.integrated_live_state_lock = asyncio.Lock()
+        cog.integrated_live_achievements = {}
+        cog.integrated_live_snapshot_times = {}
+        cog.integrated_live_confirmations = {}
+        cog.integrated_live_official_baselines = {"WR:333:average": 400}
+        cog.integrated_live_slot_baselines = {}
+        cog.integrated_live_tracked_countries = set()
+        cog._schedule_integrated_live_confirmation = Mock()
+        cog._process_confirmed_integrated_live_records = AsyncMock()
+        record = make_record("2023GENG02")
+        record.pop("tag")
+        record["attemptResult"] = 371
+        record["_integrated_round_key"] = ("DeqingSmallSpecial2026", "333-r1")
+
+        with patch.object(
+            LIVE_RECORDS.time,
+            "monotonic",
+            side_effect=[0, 0, 180, 180, 181, 181],
+        ):
+            await cog._process_integrated_live_achievements(
+                ("DeqingSmallSpecial2026", "333-r1"),
+                [record],
+            )
+            await cog._process_integrated_live_achievements(
+                ("OtherCompetition2026", "333-r1"),
+                [],
+            )
+            cog._process_confirmed_integrated_live_records.assert_not_awaited()
+            await cog._process_integrated_live_achievements(
+                ("DeqingSmallSpecial2026", "333-r1"),
+                [record],
+            )
+
+        cog._process_confirmed_integrated_live_records.assert_awaited_once()
 
     async def test_authorized_command_defers_publicly_before_database_work(self):
         events = []
@@ -755,6 +905,55 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("**WCA Live:** Off", response)
         self.assertNotIn("enabled", response)
         self.assertNotIn("disabled", response)
+
+    async def test_turning_integrated_source_on_clears_auto_pause(self):
+        scheduled = []
+
+        def consume_coroutine(coroutine):
+            scheduled.append(coroutine)
+            coroutine.close()
+            return Mock()
+
+        ctx = types.SimpleNamespace(
+            guild_id=123,
+            author=types.SimpleNamespace(id=697176514676129933, roles=[]),
+            defer=AsyncMock(),
+            edit=AsyncMock(),
+            respond=AsyncMock(),
+        )
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        cog.bot = types.SimpleNamespace(
+            loop=types.SimpleNamespace(create_task=consume_coroutine)
+        )
+        cog.records_check_lock = asyncio.Lock()
+        cog.record_source_states = dict(LIVE_RECORDS.RECORD_SOURCE_DEFAULTS)
+        cog.integrated_live_pause_reason = "old contract mismatch"
+        cog.integrated_live_contract_error_times = [1]
+
+        states = dict(LIVE_RECORDS.RECORD_SOURCE_DEFAULTS)
+        states["wca_integrated"] = True
+        with (
+            patch.object(LIVE_RECORDS, "RECORD_SOURCE_GUILD_IDS", [123]),
+            patch.object(
+                LIVE_RECORDS,
+                "save_record_source_state",
+                return_value=states,
+            ),
+        ):
+            await LIVE_RECORDS.liveRecordsCog.recordsource.callback(
+                cog,
+                ctx,
+                "wca_integrated",
+                "on",
+            )
+
+        self.assertIsNone(cog.integrated_live_pause_reason)
+        self.assertEqual(cog.integrated_live_contract_error_times, [])
+        self.assertEqual(len(scheduled), 1)
+        self.assertIn(
+            "**Integrated WCA Live:** On",
+            ctx.edit.await_args.kwargs["content"],
+        )
 
     async def test_disabled_source_skips_immediate_check(self):
         cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
