@@ -16,6 +16,16 @@ REMINDER_MINUTES_BEFORE = 60
 REGISTRATION_REMINDER_CHECK_SECONDS = 60
 ANNOUNCER_LOOKAHEAD_MONTHS = 12
 WCA_COMPETITION_URL = "https://www.worldcubeassociation.org/competitions/{}"
+SPECIAL_COMPETITION_IDS = {"WC2027"}
+
+
+def _is_special_announcer_comp(comp):
+    if not isinstance(comp, dict):
+        return False
+    return (
+        comp.get("id") in SPECIAL_COMPETITION_IDS
+        or wca_function.is_special_fmc_comp(comp.get("name"))
+    )
 
 
 def _people_field(singular, dual, plural, people):
@@ -182,7 +192,7 @@ class annouceCog(commands.Cog, name="annouce command"):
         distanced_comps = wca_function.filter_by_distance(all_comps)
         special_comps = [
             comp for comp in all_comps
-            if wca_function.is_special_fmc_comp(comp.get("name"))
+            if _is_special_announcer_comp(comp)
         ]
         distanced_comp_ids = {comp["id"] for comp in distanced_comps}
         merged_comps = list(distanced_comps)
