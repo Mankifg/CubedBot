@@ -1,3 +1,5 @@
+import asyncio
+
 import discord
 from discord.ext import commands
 
@@ -113,7 +115,7 @@ class compCog(commands.Cog, name="comp command"):
     async def comp(self, ctx, id):
         await ctx.defer()
 
-        success, data = wca_function.get_comp_data(id)
+        success, data = await asyncio.to_thread(wca_function.get_comp_data, id)
 
         if not success:
             q = discord.Embed(
@@ -125,10 +127,12 @@ class compCog(commands.Cog, name="comp command"):
             return
 
         is_special_fmc = wca_function.is_special_fmc_comp(data["name"])
+        await asyncio.to_thread(wca_function.load_countries)
+        country_name = wca_function.COUNTRIES_DICT.get(data["country"], data["country"])
 
         q = discord.Embed(
             title=f"{wca_function.comp_title_prefix(data['name'], data['country'])} | {data['name']}",
-            description=f"{data['city']}, {wca_function.COUNTRIES_DICT.get(data['country'])} | [{data['id']}](https://www.worldcubeassociation.org/competitions/{data['id']})",
+            description=f"{data['city']}, {country_name} | [{data['id']}](https://www.worldcubeassociation.org/competitions/{data['id']})",
             color=discord.Colour.blue(),
         )
         start_date = data["date"]["from"]

@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env")
 
-from src import db  # noqa: E402
+from src import db, wca_countries  # noqa: E402
 from src.cubing_china_records import (  # noqa: E402
     CUBING_CHINA_API_BASE,
     active_wca_competitions,
@@ -34,17 +34,9 @@ from src.record_slots import (  # noqa: E402
     record_aliases,
     seed_record,
 )
+from src.wca_official_records import fetch_official_record_rows  # noqa: E402
 
 
-REQUEST_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/json",
-}
-OFFICIAL_RECORDS_URL = "https://www.worldcubeassociation.org/results/records"
-WCA_COUNTRIES_URL = "https://www.worldcubeassociation.org/api/v0/countries"
 WCA_LIVE_URL = "https://live.worldcubeassociation.org/api/graphql"
 FALSE_LEGACY_KEYS = {
     "record:WR:333:single:2019WUJU07:232:guangzhougrandopen2026",
@@ -133,18 +125,9 @@ def baseline_deliveries(record, targets, source):
 
 
 def country_map():
-    response = requests.get(
-        WCA_COUNTRIES_URL,
-        headers=REQUEST_HEADERS,
-        timeout=30,
-    )
-    response.raise_for_status()
-    countries = response.json()
-    return {
-        str(country.get("id") or country.get("name")): str(country.get("iso2") or "")
-        for country in countries
-        if isinstance(country, dict)
-    }
+    if not wca_countries.load_countries():
+        raise ValueError("WCA country list unavailable")
+    return {row["id"]: row["iso2"] for row in wca_countries.c_data}
 
 
 def official_row_to_record(row, tag, countries):
@@ -205,17 +188,7 @@ def fetch_official_records():
         ("Slovenia", "NR"),
         ("Croatia", "NR"),
     ):
-        response = requests.get(
-            OFFICIAL_RECORDS_URL,
-            params={"region": region, "show": "mixed"},
-            headers=REQUEST_HEADERS,
-            timeout=30,
-        )
-        response.raise_for_status()
-        rows = response.json().get("rows", [])
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
+        for row in fetch_official_record_rows(region):
             record = official_row_to_record(row, tag, countries)
             if record is not None and relevant_record(record):
                 records.append(record)

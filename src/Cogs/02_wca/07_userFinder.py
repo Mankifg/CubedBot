@@ -7,6 +7,7 @@ import datetime
 from datetime import timedelta
 import time
 import asyncio
+from collections import Counter
 
 import src.db as db
 from src.hardstorage import *
@@ -17,48 +18,7 @@ from src.guild_access import both_guild_ids
 COMP_URL = "https://www.worldcubeassociation.org/competitions/{}"
 REGISTERED_URL = "https://www.worldcubeassociation.org/api/v1/competitions/{}/registrations"
 NUMBER_OF_DAYS_TO_SEARCH = 7
-URL_FOR_REGIONS = "https://www.worldcubeassociation.org/api/v0/countries"
 
-def _load_regions():
-    try:
-        resp = requests.get(URL_FOR_REGIONS, timeout=8)
-        resp.raise_for_status()
-        raw_regions = resp.json()
-        if isinstance(raw_regions, dict):
-            raw_regions = raw_regions.get("items", [])
-        if isinstance(raw_regions, list):
-            return raw_regions
-    except requests.RequestException as exc:
-        print(f"[WARN] regions fetch failed: {exc}; using local country fallback")
-
-    fallback = []
-    for iso2, name in getattr(wca_function, "COUNTRIES_DICT", {}).items():
-        if isinstance(iso2, str) and isinstance(name, str):
-            fallback.append({"iso2": iso2, "name": name})
-    return fallback
-
-raw_regions = _load_regions()
-
-REGIONS = []
-ISO2 = []
-for elem in raw_regions:
-    if not isinstance(elem, dict):
-        continue
-    iso2 = elem.get("iso2Code") or elem.get("iso2")
-    name = elem.get("name")
-    if not isinstance(iso2, str) or not isinstance(name, str):
-        continue
-    ISO2.append(iso2.lower())
-    REGIONS.append(f"{iso2.lower()} - {name}")
-
-COUNTRY_NAMES = {}
-for elem in raw_regions:
-    if not isinstance(elem, dict):
-        continue
-    iso2 = elem.get("iso2Code") or elem.get("iso2")
-    name = elem.get("name")
-    if isinstance(iso2, str) and isinstance(name, str):
-        COUNTRY_NAMES[iso2.lower()] = name
 
 def convert_to_abbreviated_form(full_name):
     name_parts = full_name.strip().split()
@@ -124,7 +84,7 @@ def _localize_competitions_label(language, count):
     return "competition" if count == 1 else "competitions"
 
 def _weekly_copy(language, country_code):
-    country_name = COUNTRY_NAMES.get(country_code.lower(), country_code.upper())
+    country_name = wca_function.COUNTRIES_DICT.get(country_code.upper(), country_code.upper())
     if language == "sl":
         return {
             "title": "Iskalec tekmovanj",
@@ -197,203 +157,107 @@ class userfinderCog(commands.Cog, name="userfinder command"):
 
         return "sl"
 
-    async def _build_userfinder_sections(self, nat, start_date, end_date, language="sl"):
-        all_competitions = wca_function.list_of_events_from(start_date, end_date)
-
-        s_time = time.time()
-        atLeastOneComp = False
-        fetch_failures = 0
-        send_obj = []
-        send_single = ""
-
-        for competition_id in all_competitions:
-            resp = None
-            for _ in range(4):
-                try:
-                    resp = await asyncio.to_thread(
-                        requests.get,
-                        REGISTERED_URL.format(competition_id),
-                        timeout=4,
-                    )
-                    if resp.status_code == 200:
-                        break
-                except requests.RequestException:
-                    resp = None
-
-            if resp is None or resp.status_code != 200:
-                fetch_failures += 1
-                continue
-
+    @staticmethod
+    def _fetch_registration_counts(competition_id):
+        for _ in range(4):
             try:
-                resp = resp.json()
-            except ValueError:
-                fetch_failures += 1
-                continue
+                response = requests.get(REGISTERED_URL.format(competition_id), timeout=4)
+                response.raise_for_status()
+                registrations = response.json()
+                if not isinstance(registrations, list):
+                    raise ValueError("unexpected registration list")
 
-            matching_competitors = 0
-            for user in resp:
-                iso2_code = user["user"]["country_iso2"]
-                if iso2_code.lower() == nat.lower():
-                    matching_competitors += 1
+                counts = Counter()
+                for registration in registrations:
+                    user = registration.get("user") if isinstance(registration, dict) else None
+                    country = user.get("country_iso2") if isinstance(user, dict) else None
+                    if (
+                        not isinstance(country, str)
+                        or len(country) != 2
+                        or not country.isascii()
+                        or not country.isalpha()
+                    ):
+                        raise ValueError("registration has no valid country")
+                    counts[country.lower()] += 1
+                return counts
+            except (requests.RequestException, ValueError) as exc:
+                error = exc
 
-            if matching_competitors > 0:
-                atLeastOneComp = True
-                success, comp_data = await asyncio.to_thread(wca_function.get_comp_data, competition_id)
-                competition_name = competition_id
-                if success:
-                    competition_name = comp_data.get("name", competition_id)
-
-                to_add = _build_userfinder_item(
-                    competition_name,
-                    competition_id,
-                    matching_competitors,
-                    language,
-                )
-                if len(send_single) + len(to_add) > 1024:
-                    send_obj.append(send_single)
-                    send_single = to_add
-                else:
-                    send_single += to_add
-
-        if send_single != "":
-            send_obj.append(send_single)
-        if not atLeastOneComp:
-            send_obj = ["Ni rezultatov."]
-
-        elapsed = int(round(time.time() - s_time))
-        return all_competitions, send_obj, elapsed
+        raise ValueError(f"{competition_id}: registrations unavailable after 4 attempts: {error}") from error
 
     async def _scan_weekly_targets(self, targets, start_date, end_date):
-        all_competitions = wca_function.list_of_events_from(start_date, end_date)
-
+        if end_date.date() < start_date.date():
+            raise ValueError("competition scan end date precedes its start date")
+        competitions = await asyncio.to_thread(
+            wca_function.find_by_date_range,
+            start_date.date(),
+            end_date.date(),
+            require_complete=True,
+        )
         target_meta = {}
         for target in targets:
-            target_key = str(target.get("key", "")).strip()
+            key = str(target.get("key", "")).strip()
             country = str(target.get("country", "")).lower().strip()
             language = str(target.get("language", "en")).lower().strip() or "en"
-            if not target_key or not country:
-                continue
-            target_meta[target_key] = {
-                "country": country,
-                "language": language,
-                "items": [],
-            }
+            if not key or not country or key in target_meta:
+                raise ValueError("invalid or duplicate Userfinder target")
+            target_meta[key] = {"country": country, "language": language, "items": []}
 
-        s_time = time.time()
-        comp_name_cache = {}
+        started = time.monotonic()
+        for competition in competitions:
+            competition_id = competition["id"]
+            counts = await asyncio.to_thread(self._fetch_registration_counts, competition_id)
+            for meta in target_meta.values():
+                count = counts[meta["country"]]
+                if count:
+                    meta["items"].append(_build_userfinder_item(
+                        competition.get("name") or competition_id,
+                        competition_id,
+                        count,
+                        meta["language"],
+                    ))
 
-        for competition_id in all_competitions:
-            resp = None
-            for _ in range(4):
-                try:
-                    resp = await asyncio.to_thread(
-                        requests.get,
-                        REGISTERED_URL.format(competition_id),
-                        timeout=4,
-                    )
-                    if resp.status_code == 200:
-                        break
-                except requests.RequestException:
-                    resp = None
-
-            if resp is None or resp.status_code != 200:
-                continue
-
-            try:
-                registrations = resp.json()
-            except ValueError:
-                continue
-
-            counts = {key: 0 for key in target_meta.keys()}
-            for user in registrations:
-                iso2_code = str(user["user"]["country_iso2"]).lower()
-                for target_key, meta in target_meta.items():
-                    if iso2_code == meta["country"]:
-                        counts[target_key] += 1
-
-            matched_keys = [key for key, value in counts.items() if value > 0]
-            if not matched_keys:
-                continue
-
-            if competition_id not in comp_name_cache:
-                success, comp_data = await asyncio.to_thread(wca_function.get_comp_data, competition_id)
-                comp_name_cache[competition_id] = comp_data.get("name", competition_id) if success else competition_id
-
-            competition_name = comp_name_cache[competition_id]
-            for target_key in matched_keys:
-                count = counts[target_key]
-                language = target_meta[target_key]["language"]
-                target_meta[target_key]["items"].append(
-                    _build_userfinder_item(competition_name, competition_id, count, language)
-                )
-
-        elapsed = int(round(time.time() - s_time))
-        return all_competitions, target_meta, elapsed
+        return competitions, target_meta, round(time.monotonic() - started)
 
     def _chunk_weekly_items(self, items, empty_text):
-        send_obj = []
-        send_single = ""
+        chunks = []
+        current = ""
         for item in items:
-            if len(send_single) + len(item) > 1024:
-                send_obj.append(send_single)
-                send_single = item
+            if len(current) + len(item) > 1024:
+                if not current or len(item) > 1024:
+                    raise ValueError("Userfinder item exceeds Discord's embed field limit")
+                chunks.append(current)
+                current = item
             else:
-                send_single += item
-        if send_single:
-            send_obj.append(send_single)
-        if not send_obj:
-            send_obj = [empty_text]
-        return send_obj
+                current += item
+        if current:
+            chunks.append(current)
+        return chunks or [empty_text]
 
-    async def _send_weekly_target(self, target, all_competitions, target_meta, elapsed, start_date, end_date):
-        target_key = str(target.get("key", "")).strip()
-        if not target_key or target_key not in target_meta:
-            return
-
-        channel = target.get("channel")
-        try:
-            channel = int(channel)
-        except (TypeError, ValueError):
-            print(f"[ERROR] invalid userfinder target channel for {target_key}: {channel}")
-            return
-
-        ch = self.bot.get_channel(channel)
-        if ch is None:
-            try:
-                ch = await self.bot.fetch_channel(channel)
-            except Exception as exc:
-                print(f"[ERROR] userfinder_channel not found for {target_key}: {channel} ({exc})")
-                return
-
-        country = target_meta[target_key]["country"]
-        language = target_meta[target_key]["language"]
-        copy = _weekly_copy(language, country)
-        send_obj = self._chunk_weekly_items(target_meta[target_key]["items"], copy["empty"])
-
-        q = discord.Embed(title=copy["title"])
-        q.add_field(
+    def _result_embeds(self, meta, competition_count, elapsed, start_date, end_date):
+        copy = _weekly_copy(meta["language"], meta["country"])
+        chunks = self._chunk_weekly_items(meta["items"], copy["empty"])
+        first = discord.Embed(title=copy["title"])
+        first.add_field(
             name=copy["period"],
             value=f"<t:{int(start_date.timestamp())}:D> - <t:{int(end_date.timestamp())}:D>",
         )
-        first_send = await ch.send(embed=q)
+        first.add_field(name=copy["competitions"], value=chunks[0], inline=False)
+        first.add_field(name=copy["stats"], value=copy["stats_value"](competition_count, elapsed))
 
-        q.add_field(
-            name=copy["competitions"],
-            value=send_obj[0],
-            inline=False,
-        )
-        q.add_field(
-            name=copy["stats"],
-            value=copy["stats_value"](len(all_competitions), elapsed),
-        )
-        await first_send.edit(embed=q)
+        embeds = [first]
+        for index, chunk in enumerate(chunks[1:], start=2):
+            part = discord.Embed(title=copy["part"](index))
+            part.add_field(name=".", value=chunk)
+            embeds.append(part)
+        return embeds
 
-        if len(send_obj) > 1:
-            for i in range(1, len(send_obj)):
-                part = discord.Embed(title=copy["part"](i + 1))
-                part.add_field(name=".", value=send_obj[i])
-                await ch.send(embed=part)
-        print(f"[INFO] weekly_userfinder sent target {target_key} to channel {channel}")
+    async def _prepare_weekly_delivery(self, target, meta, count, elapsed, start_date, end_date):
+        channel_id = int(target["channel"])
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            channel = await self.bot.fetch_channel(channel_id)
+        return channel, self._result_embeds(meta, count, elapsed, start_date, end_date)
 
     @tasks.loop(time=datetime.time(hour=16, minute=0, tzinfo=datetime.timezone.utc))
     async def weekly_userfinder(self):
@@ -413,13 +277,23 @@ class userfinderCog(commands.Cog, name="userfinder command"):
                 print("[WARN] no userfinder targets configured")
                 return
 
-            all_competitions, target_meta, elapsed = await self._scan_weekly_targets(targets, start_date, end_date)
+            if not await asyncio.to_thread(wca_function.load_countries):
+                raise ValueError("WCA country list unavailable")
+            competitions, target_meta, elapsed = await self._scan_weekly_targets(
+                targets, start_date, end_date
+            )
+            deliveries = []
             for target in targets:
-                target_key = str(target.get("key", "")).strip() or "unknown"
-                try:
-                    await self._send_weekly_target(target, all_competitions, target_meta, elapsed, start_date, end_date)
-                except Exception as exc:
-                    print(f"[ERROR] weekly_userfinder target failed for {target_key}: {exc}")
+                target_key = target["key"].strip()
+                channel, embeds = await self._prepare_weekly_delivery(
+                    target, target_meta[target_key], len(competitions),
+                    elapsed, start_date, end_date,
+                )
+                deliveries.append((target_key, channel, embeds))
+            for target_key, channel, embeds in deliveries:
+                for embed in embeds:
+                    await channel.send(embed=embed)
+                print(f"[INFO] weekly_userfinder sent target {target_key} to channel {channel.id}")
 
             self._last_weekly_run = run_key
         except Exception as exc:
@@ -429,7 +303,11 @@ class userfinderCog(commands.Cog, name="userfinder command"):
     async def before_weekly_userfinder(self):
         await self.bot.wait_until_ready()
     async def get_regions(ctx: discord.AutocompleteContext):
-        return REGIONS
+        await asyncio.to_thread(wca_function.load_countries)
+        return [
+            f"{iso2.lower()} - {name}"
+            for iso2, name in wca_function.COUNTRIES_DICT.items()
+        ]
 
     @discord.command(
         name="userfinder",
@@ -446,55 +324,50 @@ class userfinderCog(commands.Cog, name="userfinder command"):
         end_date:str=None,
         ):
 
-        nat = nationality.split("-")[0].strip()
-        if nat not in ISO2:
-            language = self._resolve_manual_language(ctx.guild_id)
-            if language == "sl":
-                error = discord.Embed(title="Region should be picked from one of the provided ones",
-                                  description="Izbrati je potrebo eno izmed regij iz seznama.",
-                                  color=discord.Colour.red())
-            else:
-                error = discord.Embed(title="Region should be picked from one of the provided ones",
-                                  description="Please select one of the provided regions from the list.",
-                                  color=discord.Colour.red())
-            await ctx.respond(embed=error)
+        try:
+            await ctx.defer()
+        except discord.HTTPException as exc:
+            print(f"[ERROR] /userfinder could not acknowledge interaction: {exc}")
             return
-        language = self._resolve_manual_language(ctx.guild_id)
-        await ctx.defer()
 
-        start_date = dt.now()
-        if valid_time(user_start_date):
-            start_date = dt.strptime(user_start_date, '%Y-%m-%d')
+        try:
+            nat = nationality.split("-")[0].strip().lower()
+            if not await asyncio.to_thread(wca_function.load_countries):
+                raise ValueError("WCA country list unavailable")
+            if nat.upper() not in wca_function.COUNTRIES_DICT:
+                raise ValueError("unknown Userfinder country")
+            language = self._resolve_manual_language(ctx.guild_id)
 
-        if end_date is None:
-            end_date = start_date + timedelta(days=NUMBER_OF_DAYS_TO_SEARCH)
-        elif end_date.isnumeric():
-            end_date = start_date + timedelta(days=int(end_date))
-        elif not valid_time(end_date):
-            end_date = start_date + timedelta(days=NUMBER_OF_DAYS_TO_SEARCH)
-        else:
-            end_date = dt.strptime(end_date, '%Y-%m-%d')
+            start_date = (
+                dt.strptime(user_start_date, "%Y-%m-%d")
+                if valid_time(user_start_date) else dt.now()
+            )
+            if end_date is not None and end_date.isnumeric():
+                finish = start_date + timedelta(days=int(end_date))
+            elif valid_time(end_date):
+                finish = dt.strptime(end_date, "%Y-%m-%d")
+            else:
+                finish = start_date + timedelta(days=NUMBER_OF_DAYS_TO_SEARCH)
 
-        all_competitions, send_obj, elapsed = await self._build_userfinder_sections(nat, start_date, end_date, language=language)
-        copy = _weekly_copy(language, nat)
+            targets = [{"key": "manual", "country": nat, "language": language}]
+            competitions, metadata, elapsed = await self._scan_weekly_targets(targets, start_date, finish)
+            embeds = self._result_embeds(metadata["manual"], len(competitions), elapsed, start_date, finish)
+        except Exception as exc:
+            print(f"[ERROR] /userfinder failed: {exc}")
+            try:
+                await ctx.delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as cleanup_exc:
+                print(f"[WARN] /userfinder could not clear deferred response: {cleanup_exc}")
+            return
 
-        q = discord.Embed(title=copy["title"])
-        q.add_field(name=copy["period"],
-                    value=f"<t:{int(start_date.timestamp())}:D> - <t:{int(end_date.timestamp())}:D>")
-        q.add_field(name=copy["competitions"], value=send_obj[0], inline=False)
-        q.add_field(
-            name=copy["stats"],
-            value=copy["stats_value"](len(all_competitions), elapsed),
-        )
-        await ctx.respond(embed=q)
-
-        if (len(send_obj) > 1):
-            for i in range(1,len(send_obj)):
-                send_single = send_obj[i]
-
-                q = discord.Embed(title=copy["part"](i + 1))
-                q.add_field(name=".",value=send_single)
-                await ctx.send(embed=q)
+        try:
+            await ctx.respond(embed=embeds[0])
+            for embed in embeds[1:]:
+                await ctx.send(embed=embed)
+        except discord.HTTPException as exc:
+            print(f"[ERROR] /userfinder delivery failed: {exc}")
 
 
 

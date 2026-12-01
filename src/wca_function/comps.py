@@ -3,7 +3,7 @@ import calendar
 from datetime import date
 
 
-def find_by_date_range(start, end):
+def find_by_date_range(start, end, *, require_complete=False):
     params = {
         "include_cancelled": "false",
         "sort": "start_date,end_date,name",
@@ -13,21 +13,28 @@ def find_by_date_range(start, end):
     }
 
     data = []
+    seen = set()
     while True:
         try:
             resp = requests.get(url=COMPETITION_INDEX_API, params=params, timeout=20)
-        except requests.RequestException as exc:
-            print(f"[WARN] competition index fetch failed for {start} - {end}, page {params['page']}: {exc}")
-            break
-        if resp.status_code != 200:
-            print(f"[WARN] competition index returned {resp.status_code} for {start} - {end}, page {params['page']}")
-            break
-        try:
+            if resp.status_code != 200:
+                raise ValueError(f"WCA returned HTTP {resp.status_code}")
             page_data = resp.json()
-        except ValueError as exc:
-            print(f"[WARN] competition index JSON failed for {start} - {end}, page {params['page']}: {exc}")
+            if not isinstance(page_data, list):
+                raise ValueError("unexpected WCA competition index response")
+            if require_complete:
+                for entry in page_data:
+                    comp_id = entry.get("id") if isinstance(entry, dict) else None
+                    if not isinstance(comp_id, str) or not comp_id.strip() or comp_id in seen:
+                        raise ValueError("missing or repeated competition ID")
+                    seen.add(comp_id)
+        except (requests.RequestException, ValueError) as exc:
+            message = f"competition index failed for {start} - {end}, page {params['page']}: {exc}"
+            if require_complete:
+                raise ValueError(message) from exc
+            print(f"[WARN] {message}")
             break
-        if not isinstance(page_data, list) or not page_data:
+        if not page_data:
             break
         data.extend(page_data)
         params["page"] += 1

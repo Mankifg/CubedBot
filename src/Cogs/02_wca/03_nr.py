@@ -1,16 +1,14 @@
 import asyncio
-from urllib.parse import quote
 
 import discord
 from discord.ext import commands
-import requests
 
 import src.functions as functions
 import src.hardstorage as hs
 from src.guild_access import primary_guild_id, croatian_guild_id
+from src.wca_official_records import fetch_official_record_rows, records_page_url
 
 
-RECORDS_PAGE_URL = "https://www.worldcubeassociation.org/results/records"
 EVENT_LABEL_TO_ID = {
     "All": None,
     "222": "222",
@@ -83,17 +81,6 @@ EVENT_GROUPS = {
     "NxN Cubes": ["222", "333", "444", "555", "666", "777"],
 }
 
-REQUEST_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/json",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Sec-Fetch-Site": "same-origin",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Dest": "empty",
-}
 
 EVENT_CHOICES = list(EVENT_LABEL_TO_ID.keys())
 
@@ -112,10 +99,6 @@ def _default_country_for_guild(guild_id):
     if guild_id == primary_guild_id():
         return ("SI", "Slovenia")
     return ("SI", "Slovenia")
-
-
-def _records_url(country_name):
-    return f"{RECORDS_PAGE_URL}?region={quote(country_name)}&show=mixed"
 
 
 def _format_best_value(event_id, rank_type, value):
@@ -171,11 +154,8 @@ def _dedupe_records_by_person(records):
 
 
 def _fetch_country_records(country_name, event_ids):
-    url = _records_url(country_name)
-    response = requests.get(url, headers=REQUEST_HEADERS, timeout=20)
-    response.raise_for_status()
-    payload = response.json()
-    rows = payload.get("rows", []) if isinstance(payload, dict) else []
+    url = records_page_url(country_name)
+    rows = fetch_official_record_rows(country_name)
 
     grouped = {}
     for row in rows:
@@ -277,15 +257,15 @@ class nrCog(commands.Cog, name="national records command"):
                 _fetch_country_records, country_name, event_ids
             )
         except Exception as exc:
+            print(f"[ERROR] /nr records fetch failed for {country_name}: {exc}")
             q = discord.Embed(
                 title="Could not fetch national records",
                 description=(
                     "The national-records data source could not be loaded right now.\n"
-                    f"[Open records page]({_records_url(country_name)})"
+                    f"[Open records page]({records_page_url(country_name)})"
                 ),
                 color=discord.Colour.red(),
             )
-            q.set_footer(text=str(exc)[:200])
             await ctx.respond(embed=q)
             return
 

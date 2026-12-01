@@ -8,11 +8,14 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
 
+from src.wca_official_records import RECORDS_PAGE_URL
+
 
 def load_live_records_module():
     fake_wca = types.ModuleType("src.wca_function")
     fake_wca.c_data = []
     fake_wca.COUNTRIES_DICT = {}
+    fake_wca.load_countries = Mock(return_value=True)
     fake_db = types.ModuleType("src.db")
     fake_functions = types.ModuleType("src.functions")
     fake_guild_access = types.ModuleType("src.guild_access")
@@ -380,15 +383,15 @@ class RecordSourceLinkTests(unittest.TestCase):
 
         self.assertEqual(
             LIVE_RECORDS.record_competition_url(world, "wca_official"),
-            "https://www.worldcubeassociation.org/results/records?region=World&show=mixed",
+            f"{RECORDS_PAGE_URL}?region=world&show=mixed",
         )
         self.assertEqual(
             LIVE_RECORDS.record_competition_url(europe, "wca_official"),
-            "https://www.worldcubeassociation.org/results/records?region=_Europe&show=mixed",
+            f"{RECORDS_PAGE_URL}?region=_Europe&show=mixed",
         )
         self.assertEqual(
             LIVE_RECORDS.record_competition_url(national, "wca_official"),
-            "https://www.worldcubeassociation.org/results/records?region=Slovenia&show=mixed",
+            f"{RECORDS_PAGE_URL}?region=SI&show=mixed",
         )
 
     def test_link_metadata_does_not_change_canonical_identity(self):
@@ -786,6 +789,20 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
 
     def test_integrated_classifier_always_loads_higher_level_baselines(self):
         cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+
+        def records_for_region(_region, tag):
+            records = []
+            for event, kinds in LIVE_RECORDS.RECORD_TYPES_BY_EVENT.items():
+                if event == "fto":
+                    continue
+                for kind in kinds:
+                    record = make_record("2023TEST01", tag, kind)
+                    result = record["result"]
+                    result["person"]["country"]["iso2"] = "SI"
+                    result["round"]["competitionEvent"]["event"]["id"] = event
+                    records.append(record)
+            return records
+
         with (
             patch.object(
                 LIVE_RECORDS,
@@ -795,7 +812,7 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 LIVE_RECORDS,
                 "fetch_official_records",
-                return_value=[],
+                side_effect=records_for_region,
             ) as fetch_records,
         ):
             cog._fetch_integrated_live_official_baselines([{
@@ -952,6 +969,8 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         cog.integrated_live_snapshot_times = {}
         cog.integrated_live_confirmations = {}
         cog.integrated_live_official_baselines = {"WR:333:average": 400}
+        cog.integrated_live_baselines_loaded_at = 0
+        cog.integrated_live_baseline_epoch = 1
         cog.integrated_live_slot_baselines = {}
         cog.integrated_live_tracked_countries = set()
         cog._schedule_integrated_live_confirmation = Mock()
@@ -964,7 +983,7 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             LIVE_RECORDS.time,
             "monotonic",
-            side_effect=[0, 0, 180, 180, 181, 181],
+            side_effect=[0, 180, 181],
         ):
             await cog._process_integrated_live_achievements(
                 ("DeqingSmallSpecial2026", "333-r1"),
@@ -981,6 +1000,155 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
             )
 
         cog._process_confirmed_integrated_live_records.assert_awaited_once()
+
+    def make_integrated_baseline_cog(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        cog.record_source_states = {"wca_integrated": True, "wca_official": False}
+        cog.integrated_live_pause_reason = None
+        cog.integrated_live_state_lock = asyncio.Lock()
+        cog.integrated_live_baseline_lock = asyncio.Lock()
+        cog.integrated_live_tracked_countries = set()
+        cog.integrated_live_official_baselines = {}
+        cog.integrated_live_slot_baselines = {}
+        cog.integrated_live_baselines_loaded_at = None
+        cog.integrated_live_baseline_epoch = 0
+        cog.integrated_live_baseline_failed = False
+        cog.integrated_live_confirmations = {}
+        cog.integrated_live_confirmation_task = None
+        cog.integrated_live_confirmation_deadline = None
+        cog.integrated_live_last_full_reconciles = {}
+        cog.integrated_live_achievements = {}
+        cog.integrated_live_snapshot_times = {}
+        cog._schedule_integrated_live_confirmation = Mock()
+        return cog
+
+    async def test_integrated_baseline_failure_invalidates_queued_delivery(self):
+        cog = self.make_integrated_baseline_cog()
+        cog.records_check_lock = asyncio.Lock()
+        with patch.object(LIVE_RECORDS, "time", types.SimpleNamespace(monotonic=Mock(return_value=100))):
+            cog._fetch_integrated_live_official_baselines = Mock(return_value={"WR:333:average": 400})
+            self.assertTrue(await cog._ensure_integrated_live_baselines([]))
+            epoch_before_failure = cog.integrated_live_baseline_epoch
+            cog.integrated_live_confirmations["old"] = 100
+            cog.integrated_live_confirmation_task = Mock()
+            confirmation_task = cog.integrated_live_confirmation_task
+
+            cog._fetch_integrated_live_official_baselines.side_effect = ValueError("partial feed")
+            self.assertFalse(await cog._ensure_integrated_live_baselines([], force=True))
+            self.assertFalse(cog._integrated_live_baselines_ready())
+            self.assertFalse(cog.integrated_live_confirmations)
+            confirmation_task.cancel.assert_called_once()
+
+            cog._fetch_integrated_live_official_baselines.side_effect = None
+            cog.integrated_live_last_full_reconciles["Old2026"] = 95
+            self.assertTrue(await cog._ensure_integrated_live_baselines([]))
+            self.assertFalse(cog.integrated_live_last_full_reconciles)
+            with patch.object(LIVE_RECORDS, "load_live_record_targets") as load_targets:
+                await cog._process_confirmed_integrated_live_records([], epoch_before_failure)
+            load_targets.assert_not_called()
+
+    async def test_incomplete_refresh_cannot_replace_existing_baselines(self):
+        cog = self.make_integrated_baseline_cog()
+        cog.integrated_live_baselines_loaded_at = 0
+        cog.integrated_live_official_baselines = {
+            "WR:333:average": 390,
+            "ER:333:average": 430,
+        }
+        cog._fetch_integrated_live_official_baselines = Mock(
+            return_value={"WR:333:average": 380}
+        )
+        self.assertFalse(await cog._ensure_integrated_live_baselines([], force=True))
+        self.assertFalse(cog._integrated_live_baselines_ready())
+        self.assertEqual(cog.integrated_live_official_baselines["ER:333:average"], 430)
+
+    async def test_integrated_blocks_cold_start_and_expired_baselines_even_with_slots(self):
+        cog = self.make_integrated_baseline_cog()
+        record = make_record("2023GENG02")
+        record.pop("tag")
+        round_key = ("DeqingSmallSpecial2026", "333-r1")
+        record["_integrated_round_key"] = round_key
+        cog.integrated_live_slot_baselines = {"WR:333:average": 400}
+        now = LIVE_RECORDS.INTEGRATED_LIVE_BASELINE_MAX_AGE_SECONDS
+        with patch.object(LIVE_RECORDS, "time", types.SimpleNamespace(monotonic=Mock(return_value=now))):
+            await cog._process_integrated_live_achievements(round_key, [record])
+            self.assertFalse(cog.integrated_live_confirmations)
+
+            cog.integrated_live_official_baselines = {"WR:333:average": 400}
+            cog.integrated_live_baselines_loaded_at = 0
+            await cog._process_integrated_live_achievements(round_key, [record])
+            self.assertFalse(cog.integrated_live_confirmations)
+        cog._schedule_integrated_live_confirmation.assert_not_called()
+
+    async def test_integrated_requires_a_new_confirmation_window_after_recovery(self):
+        cog = self.make_integrated_baseline_cog()
+        cog._process_confirmed_integrated_live_records = AsyncMock()
+        cog._fetch_integrated_live_official_baselines = Mock(
+            return_value={"WR:333:average": 400}
+        )
+        round_key = ("DeqingSmallSpecial2026", "333-r1")
+        record = make_record("2023GENG02")
+        record.pop("tag")
+        record["_integrated_round_key"] = round_key
+        mocked_time = types.SimpleNamespace(monotonic=Mock(return_value=100))
+        with patch.object(LIVE_RECORDS, "time", mocked_time):
+            self.assertTrue(await cog._ensure_integrated_live_baselines([]))
+            await cog._process_integrated_live_achievements(round_key, [record])
+
+            mocked_time.monotonic.return_value = 240
+            cog._fetch_integrated_live_official_baselines.side_effect = ValueError("unavailable")
+            self.assertFalse(await cog._ensure_integrated_live_baselines([], force=True))
+
+            mocked_time.monotonic.return_value = 300
+            cog._fetch_integrated_live_official_baselines.side_effect = None
+            self.assertTrue(await cog._ensure_integrated_live_baselines([]))
+            await cog._process_integrated_live_achievements(round_key, [record])
+            cog._process_confirmed_integrated_live_records.assert_not_awaited()
+
+            mocked_time.monotonic.return_value = 480
+            await cog._process_integrated_live_achievements(round_key, [record])
+        cog._process_confirmed_integrated_live_records.assert_awaited_once()
+
+    async def test_integrated_delivery_rechecks_epoch_after_channel_lookup(self):
+        cog = self.make_integrated_baseline_cog()
+        channel = types.SimpleNamespace(send=AsyncMock())
+
+        async def fetch_channel(_channel_id):
+            cog._invalidate_integrated_live_baselines()
+            return channel
+
+        cog.bot = types.SimpleNamespace(get_channel=Mock(return_value=None), fetch_channel=fetch_channel)
+        cog.integrated_live_official_baselines = {"WR:333:average": 400}
+        cog.integrated_live_baselines_loaded_at = 0
+        record = make_record("2023GENG02")
+        with (
+            patch.object(LIVE_RECORDS, "build_record_group_embed"),
+            patch.object(LIVE_RECORDS, "reserve_pending_records") as reserve,
+            patch.object(LIVE_RECORDS, "time", types.SimpleNamespace(monotonic=Mock(return_value=100))),
+        ):
+            await cog._process_wca_live_records(
+                [record], [{"key": "si", "include_wr": True, "channel": "1"}],
+                {}, {}, {}, source="wca_integrated", integrated_baseline_epoch=0,
+            )
+        self.assertIsNone(cog.integrated_live_baselines_loaded_at)
+        reserve.assert_not_called()
+        channel.send.assert_not_awaited()
+
+    async def test_partial_official_snapshot_does_not_send_lower_moniker(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        cog._process_official_records = AsyncMock()
+        targets = [{"key": "si", "include_wr": True, "include_er": True}]
+
+        with (
+            patch.object(LIVE_RECORDS, "load_live_record_targets", return_value=targets),
+            patch.object(LIVE_RECORDS, "load_live_record_dedupe_row", return_value={"data": {}}),
+            patch.object(LIVE_RECORDS, "fetch_official_records", side_effect=[
+                ValueError("World returned HTML"), [make_record("2023GENG02", tag="ER")],
+            ]) as fetch,
+            patch("builtins.print"),
+        ):
+            await cog._wca_official_records_check()
+        self.assertEqual(fetch.call_args_list, [call("World", "WR"), call("_Europe", "ER")])
+        cog._process_official_records.assert_not_awaited()
 
     async def test_authorized_command_defers_publicly_before_database_work(self):
         events = []

@@ -1,0 +1,222 @@
+import importlib.util
+import sys
+import types
+import unittest
+from datetime import date, datetime, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+import requests
+
+from src import wca_countries, wca_official_records
+from src.wca_function import basic, comps
+
+
+def response(payload, *, status=200, content_type="application/json; charset=utf-8"):
+    result = Mock(status_code=status, headers={"Content-Type": content_type})
+    result.json.return_value = payload
+    if status >= 400:
+        result.raise_for_status.side_effect = requests.HTTPError(str(status))
+    return result
+
+
+def record(country, tag, **extra):
+    return {
+        "event_id": "333", "type": "average", "value": 480,
+        "person_id": "2026TEST01", "competition_id": "Test2026",
+        "country_id": country, "round_id": 321,
+        "regional_average_record": tag, "attempts": [400, 440, 500, -1, 500],
+        **extra,
+    }
+
+
+class OfficialRecordsTests(unittest.TestCase):
+    def test_explicit_json_and_public_links_use_separate_regions(self):
+        examples = (
+            ("World", "world", record("China", "WR")),
+            ("_Europe", "_Europe", record("Poland", "WR")),
+            ("Slovenia", "SI", record("Slovenia", "NR")),
+            ("Croatia", "HR", record("Croatia", "NR")),
+        )
+        for region, page_region, first in examples:
+            with (
+                self.subTest(region=region),
+                patch.object(wca_countries, "load_countries", return_value=True),
+                patch.object(wca_countries, "c_data", [{"id": "Poland", "iso2": "PL"}]),
+                patch.object(wca_official_records.requests, "get") as get,
+            ):
+                tied = {**first, "person_id": "2026TEST02"}
+                get.return_value = response({"rows": [first, tied]})
+                self.assertEqual(wca_official_records.fetch_official_record_rows(region), [first, tied])
+                self.assertTrue(get.call_args.args[0].endswith("/results/records.json"))
+                self.assertEqual(get.call_args.kwargs["params"]["region"], region)
+                self.assertIn(f"/results/records?region={page_region}&show=mixed",
+                              wca_official_records.records_page_url(region))
+
+    def test_bad_record_responses_are_rejected(self):
+        cases = (
+            (response(None, content_type="text/html"), "non-JSON"),
+            (response(None, status=403), "403"),
+            (response({"rows": []}), "no usable"),
+            (response({"records": {"333": []}}), "no usable"),
+            (response({"rows": [record("Slovenia", "NR", value=True)]}), "malformed"),
+            (response({"rows": [record("Slovenia", "NR", attempts=[None])]}), "malformed"),
+            (response({"rows": [record("Croatia", "NR")]}), "outside the requested region"),
+        )
+        for reply, message in cases:
+            with self.subTest(message=message), patch.object(
+                wca_official_records.requests, "get", return_value=reply,
+            ), self.assertRaisesRegex((ValueError, requests.HTTPError), message):
+                wca_official_records.fetch_official_record_rows("Slovenia")
+
+
+class CountryAndProfileTests(unittest.TestCase):
+    def test_country_catalogue_is_retried_and_then_shared(self):
+        countries = [{"id": "Slovenia", "iso2": "SI", "name": "Slovenia"}]
+        with (
+            patch.object(wca_countries, "c_data", []),
+            patch.object(wca_countries, "COUNTRIES_DICT", {}),
+            patch.object(wca_countries, "_countries_retry_at", 0.0),
+            patch.object(wca_countries, "monotonic", return_value=0) as now,
+            patch.object(wca_countries.requests, "get", side_effect=[
+                requests.Timeout("test timeout"),
+                response(countries),
+            ]) as get,
+            patch("builtins.print"),
+        ):
+            self.assertFalse(wca_countries.load_countries())
+            self.assertEqual(wca_countries.COUNTRIES_DICT, {})
+            self.assertFalse(wca_countries.load_countries())
+            get.assert_called_once()
+            now.return_value = 61
+            self.assertTrue(wca_countries.load_countries())
+            self.assertTrue(wca_countries.load_countries())
+            self.assertEqual(wca_countries.COUNTRIES_DICT, {"SI": "Slovenia"})
+            self.assertEqual(get.call_count, 2)
+
+    def test_person_response_supplies_an_optional_avatar_without_html(self):
+        for avatar, expected in (
+            ({"thumb_url": "https://wca.test/thumb", "url": "https://wca.test/full"}, "https://wca.test/thumb"),
+            ({"thumb_url": None, "url": "https://wca.test/full"}, "https://wca.test/full"),
+            (None, ""),
+        ):
+            person = {"id": "2026TEST01", "name": "Test Person", "avatar": avatar}
+            with self.subTest(avatar=avatar), patch.object(
+                basic.requests, "get", return_value=response({"person": person}),
+            ) as get:
+                self.assertEqual(basic.get_wca_data("2026TEST01")["picture_url"], expected)
+                get.assert_called_once_with(url=basic.USER_ENDPOINT.format("2026TEST01"), timeout=10)
+
+    def test_incomplete_index_errors_only_for_strict_consumers(self):
+        dates = date(2026, 12, 2), date(2026, 12, 9)
+        first_page = [{"id": "Example2026", "name": "Example"}]
+        for require_complete in (False, True):
+            with patch.object(comps.requests, "get", side_effect=[
+                response(first_page), response(None, status=503),
+            ]), patch("builtins.print"):
+                if require_complete:
+                    with self.assertRaisesRegex(ValueError, "page 2.*503"):
+                        comps.find_by_date_range(*dates, require_complete=True)
+                else:
+                    self.assertEqual(comps.find_by_date_range(*dates), first_page)
+
+
+def load_userfinder():
+    path = Path(__file__).parents[1] / "src/Cogs/02_wca/07_userFinder.py"
+    spec = importlib.util.spec_from_file_location("userfinder_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {
+        "src.db": types.ModuleType("src.db"),
+        "src.guild_access": types.SimpleNamespace(both_guild_ids=lambda: [1, 2]),
+    }):
+        spec.loader.exec_module(module)
+    return module
+
+
+class UserfinderTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.module = load_userfinder()
+        self.cog = object.__new__(self.module.userfinderCog)
+        self.cog._last_weekly_run = None
+        self.target = {"key": "si", "country": "SI", "language": "sl", "channel": "11"}
+        self.channel = types.SimpleNamespace(id=11, send=AsyncMock())
+        self.cog.bot = types.SimpleNamespace(get_channel=Mock(return_value=self.channel))
+        self.ctx = types.SimpleNamespace(
+            guild_id=None, defer=AsyncMock(), delete=AsyncMock(),
+            respond=AsyncMock(), send=AsyncMock(),
+        )
+
+    async def run_manual(self):
+        with (
+            patch.object(self.module.wca_function, "load_countries", return_value=True),
+            patch.object(self.module.wca_function, "COUNTRIES_DICT", {"SI": "Slovenia"}),
+        ):
+            await self.module.userfinderCog.userFinder.callback(
+                self.cog, self.ctx, "si - Slovenia", "2026-12-02", "7",
+            )
+
+    async def run_weekly(self, targets=None):
+        with (
+            patch.object(self.module.datetime, "datetime", wraps=datetime) as clock,
+            patch.object(self.module, "dt", wraps=datetime) as local_clock,
+            patch.object(self.module, "_load_weekly_targets", return_value=targets or [self.target]),
+            patch.object(self.module.wca_function, "load_countries", return_value=True),
+        ):
+            clock.now.return_value = datetime(2026, 12, 2, 16, tzinfo=timezone.utc)
+            local_clock.now.return_value = datetime(2026, 12, 2, 17)
+            await self.module.userfinderCog.weekly_userfinder.coro(self.cog)
+
+    async def test_incomplete_manual_scan_logs_and_clears_the_defer(self):
+        self.cog._scan_weekly_targets = AsyncMock(side_effect=ValueError("WCA index failed"))
+        with patch("builtins.print") as log:
+            await self.run_manual()
+        self.ctx.defer.assert_awaited_once()
+        self.ctx.delete.assert_awaited_once()
+        self.ctx.respond.assert_not_awaited()
+        self.ctx.send.assert_not_awaited()
+        self.assertIn("WCA index failed", log.call_args.args[0])
+
+    async def test_failed_weekly_scan_does_not_send_partial_matches(self):
+        index = [{"id": "First2026", "name": "First"}, {"id": "Second2026", "name": "Second"}]
+        first = response([{"user": {"country_iso2": "SI"}}])
+        broken = response([{"user": {}}])
+        with (
+            patch.object(self.module.wca_function, "find_by_date_range", return_value=index) as load,
+            patch.object(self.module.requests, "get", side_effect=[first] + [broken] * 4) as fetch,
+            patch("builtins.print") as log,
+        ):
+            await self.run_weekly()
+        self.assertTrue(load.call_args.kwargs["require_complete"])
+        self.assertEqual(fetch.call_count, 5)
+        self.channel.send.assert_not_awaited()
+        self.cog.bot.get_channel.assert_not_called()
+        self.assertIsNone(self.cog._last_weekly_run)
+        self.assertIn("Second2026", log.call_args.args[0])
+
+    async def test_empty_success_sends_one_complete_weekly_embed(self):
+        with (
+            patch.object(self.module.wca_function, "find_by_date_range", return_value=[]),
+            patch("builtins.print"),
+        ):
+            await self.run_weekly()
+        self.channel.send.assert_awaited_once()
+        fields = self.channel.send.await_args.kwargs["embed"].fields
+        self.assertEqual(len(fields), 3)
+        self.assertEqual(fields[1].value, "Ni rezultatov.")
+
+    async def test_successful_manual_scan_sends_complete_results_after_retry(self):
+        with (
+            patch.object(self.module.wca_function, "find_by_date_range", return_value=[
+                {"id": "Test2026", "name": "Test Competition"},
+            ]),
+            patch.object(self.module.requests, "get", side_effect=[
+                response(None, status=503), response([{"user": {"country_iso2": "SI"}}]),
+            ]) as fetch,
+        ):
+            await self.run_manual()
+        self.assertEqual(fetch.call_count, 2)
+        self.ctx.respond.assert_awaited_once()
+        self.ctx.delete.assert_not_awaited()
+        field = self.ctx.respond.await_args.kwargs["embed"].fields[1].value
+        self.assertIn("[Test Competition]", field)
+        self.assertIn("1 tekmovalec", field)

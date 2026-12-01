@@ -83,7 +83,7 @@ class wcapCog(commands.Cog, name="wcap command"):
             await ctx.respond(embed=q)
             return
 
-        picture_url = wca_function.get_picture_url(wca_id)
+        picture_url = user_data.get("picture_url")
 
 
         idd = user_data["id"]

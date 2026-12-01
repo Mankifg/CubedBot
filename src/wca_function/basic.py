@@ -1,5 +1,4 @@
 import requests
-from bs4 import BeautifulSoup
 
 import json
 
@@ -12,22 +11,12 @@ COUNTRIES_API = WCA_BASE + "/api/v0/countries"
 USER_ENDPOINT = WCA_BASE + "/api/v0/persons/{}"
 SINGLE_COMP_BY_ID = WCA_BASE + "/api/v0/competitions/{}"
 
-WCA_USER_URL = "https://www.worldcubeassociation.org/persons/{}"
 
-c_data = requests.get(COUNTRIES_API).json()
 
 LAT_RANGE = [43.8,50.2]
 LON_RANGE = [8.8,20.7]
 
 
-COUNTRIES_DICT = {}
-for elem in c_data:
-    if not isinstance(elem, dict):
-        continue
-    iso2 = elem.get("iso2")
-    name = elem.get("name")
-    if isinstance(iso2, str) and isinstance(name, str):
-        COUNTRIES_DICT.update({iso2:name})
     
 
 def wca_id_exists(wca_id):
@@ -50,6 +39,15 @@ def get_wca_data(wca_id):
         return {}
     
     person = payload.get("person", {}) if isinstance(payload, dict) else {}
+    if not isinstance(person, dict) or not person:
+        return {}
+    avatar = person.get("avatar")
+    picture_url = ""
+    if isinstance(avatar, dict):
+        picture_url = next((
+            url for url in (avatar.get("thumb_url"), avatar.get("url"))
+            if isinstance(url, str) and url.startswith("https://")
+        ), "")
     country_iso2 = person.get("country_iso2")
     if not country_iso2 and isinstance(person.get("country"), dict):
         country_iso2 = person["country"].get("iso2")
@@ -87,6 +85,7 @@ def get_wca_data(wca_id):
     return {
         "id": person.get("id", wca_id),
         "name": person.get("name", wca_id),
+        "picture_url": picture_url,
         "country": country_iso2 or "",
         "numberOfCompetitions": payload.get("competition_count", 0) if isinstance(payload, dict) else 0,
         "rank": {
@@ -94,30 +93,6 @@ def get_wca_data(wca_id):
             "averages": averages,
         },
     }
-
-def get_html_data(url):
-    response = requests.get(url)
-    if response.status_code == 200:
-        soup = BeautifulSoup(response.text, 'html.parser')
-        html_code = str(soup)
-
-        return html_code
-    else:
-        print(f"[WARN] failed to retrieve webpage {url}. Status code: {response.status_code}")
-        return None
-
-def get_picture_url(wca_id):
-    html_code = get_html_data(WCA_USER_URL.format(wca_id))
-
-    if not html_code:
-        return ""
-        
-    soup = BeautifulSoup(html_code, 'html.parser')
-
-    img_tag = soup.find('img', class_='avatar')
-    image_url = img_tag['src']
-
-    return image_url
 
 def get_comp_data(id):
     try:

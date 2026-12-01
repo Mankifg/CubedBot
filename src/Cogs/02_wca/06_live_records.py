@@ -38,16 +38,18 @@ from src.integrated_live_records import (
 )
 from src.record_slots import (
     EUROPEAN_ISO2,
+    RECORD_TYPES_BY_EVENT,
     already_delivered,
     ensure_record_slots,
     is_slot_storage,
     merge_record_slots,
     record_delivery,
+    slot_key,
     utc_now_iso,
 )
+from src.wca_official_records import fetch_official_record_rows, records_page_url
 
 MEAN_EVENT_IDS = {"444bf", "555bf", "333fm", "666", "777"}
-RECORDS_PAGE_URL = "https://www.worldcubeassociation.org/results/records"
 CUBING_CHINA_ENABLED = os.getenv(
     "CUBING_CHINA_RECORDS_ENABLED",
     "1",
@@ -63,6 +65,7 @@ INTEGRATED_LIVE_SNAPSHOT_SECONDS = 300
 INTEGRATED_LIVE_FULL_RECONCILE_SECONDS = 1800
 INTEGRATED_LIVE_CONFIRMATION_SECONDS = 180
 INTEGRATED_LIVE_BASELINE_SECONDS = 3600
+INTEGRATED_LIVE_BASELINE_MAX_AGE_SECONDS = 5400
 INTEGRATED_LIVE_GRACE_DAYS = 2
 INTEGRATED_LIVE_DISCOVERY_PAGE_SIZE = 100
 INTEGRATED_LIVE_DISCOVERY_MAX_PAGES = 20
@@ -101,19 +104,6 @@ RECORD_SOURCE_STATE_CHOICES = [
     discord.OptionChoice("On", "on"),
     discord.OptionChoice("Off", "off"),
 ]
-
-REQUEST_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/json",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Sec-Fetch-Site": "same-origin",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Dest": "empty",
-}
-
 
 def cubing_china_stream_failure_state(
     backoff_failures,
@@ -888,9 +878,6 @@ def clear_pending_records_after_failed_send(dedupe_row, pending_map, target_key,
     )
     save_live_record_dedupe_row(dedupe_row, pending_removals=pending_removals)
 
-def records_url(country_name):
-    return f"{RECORDS_PAGE_URL}?region={quote(country_name)}&show=mixed"
-
 def record_competition_url(record, source):
     try:
         result = record["result"]
@@ -937,16 +924,14 @@ def record_competition_url(record, source):
     if source == "wca_official":
         tag = display_tag(record)
         if tag == "WR":
-            return records_url("World")
+            return records_page_url("World")
         if tag == "ER":
-            return records_url("_Europe")
+            return records_page_url("_Europe")
         if tag == "NR":
             country = result.get("person", {}).get("country", {})
-            country_name = country.get("name") or country_name_from_iso2(
-                country.get("iso2")
-            )
-            if country_name:
-                return records_url(country_name)
+            region = country.get("iso2") or country.get("name")
+            if region:
+                return records_page_url(region)
 
     return None
 
@@ -1011,6 +996,15 @@ def official_record_regions_for_target(target):
 
     return regions
 
+
+def integrated_live_target_countries(targets):
+    return {
+        country.strip().upper()
+        for target in targets
+        for country in target.get("countries", [])
+        if isinstance(country, str) and country.strip()
+    }
+
 def official_record_row_to_record(row, tag):
     event_id = row.get("event_id")
     record_type = row.get("type")
@@ -1067,21 +1061,12 @@ def official_record_row_to_record(row, tag):
     return record
 
 def fetch_official_records(region_name, tag):
-    response = requests.get(
-        records_url(region_name),
-        headers=REQUEST_HEADERS,
-        timeout=20,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    rows = payload.get("rows", []) if isinstance(payload, dict) else []
     records = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
+    for row in fetch_official_record_rows(region_name):
         record = official_record_row_to_record(row, tag)
-        if record is not None:
-            records.append(record)
+        if record is None or not record["result"]["person"]["country"]["iso2"]:
+            raise ValueError(f"WCA returned a record with unresolved identity for {region_name}")
+        records.append(record)
     return records
 
 def record_result_label(record, event_id):
@@ -1231,6 +1216,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self.integrated_live_slot_baselines = {}
         self.integrated_live_tracked_countries = set()
         self.integrated_live_baselines_loaded_at = None
+        self.integrated_live_baseline_epoch = 0
+        self.integrated_live_baseline_failed = False
         self.integrated_live_contract_error_times = []
         self.integrated_live_pause_reason = None
         self.wca_live_confirmations = {}
@@ -1339,6 +1326,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         raise RuntimeError("Integrated WCA Live request retry loop exhausted")
 
     async def _shutdown_integrated_live(self):
+        self.integrated_live_baselines_loaded_at = None
+        self.integrated_live_baseline_epoch += 1
         workers = list(self.integrated_live_workers.values())
         self.integrated_live_workers.clear()
         for worker in workers:
@@ -1508,48 +1497,96 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self.bot.loop.create_task(self._shutdown_integrated_live())
 
     def _fetch_integrated_live_official_baselines(self, targets):
-        records = []
-        regions = [("World", "WR"), ("_Europe", "ER")]
-        seen = set(regions)
-        for target in targets:
-            for country_iso2 in target.get("countries", []):
-                country_name = country_name_from_iso2(country_iso2)
-                key = (country_name, "NR")
-                if not country_name or key in seen:
-                    continue
-                seen.add(key)
-                regions.append(key)
-        for region_name, tag in regions:
-            records.extend(fetch_official_records(region_name, tag))
-        return baselines_from_tagged_records(records)
+        if not wca_function.load_countries():
+            raise ValueError("WCA country list unavailable")
+
+        regions = [("World", "WR", None), ("_Europe", "ER", None)]
+        for country_iso2 in sorted(integrated_live_target_countries(targets)):
+            country_name = country_name_from_iso2(country_iso2)
+            if not country_name:
+                raise ValueError(f"unresolved record country {country_iso2}")
+            regions.append((country_name, "NR", country_iso2))
+
+        baselines = {}
+        for region_name, tag, country_iso2 in regions:
+            regional = baselines_from_tagged_records(
+                fetch_official_records(region_name, tag)
+            )
+            if not regional:
+                raise ValueError(f"missing Integrated WCA Live baselines for {region_name}")
+            if country_iso2 is None or country_iso2 in {"SI", "HR"}:
+                required = {
+                    slot_key(tag, event, kind, country_iso2)
+                    for event, kinds in RECORD_TYPES_BY_EVENT.items()
+                    if event != "fto"  # Await actual WCA records for this new event.
+                    for kind in kinds
+                }
+                if required.difference(regional):
+                    raise ValueError(f"incomplete Integrated WCA Live baselines for {region_name}")
+            baselines.update(regional)
+        return baselines
+
+    def _integrated_live_baselines_ready(self, now=None):
+        loaded_at = self.integrated_live_baselines_loaded_at
+        if loaded_at is None or not self.integrated_live_official_baselines:
+            return False
+        if now is None:
+            now = time.monotonic()
+        return now - loaded_at < INTEGRATED_LIVE_BASELINE_MAX_AGE_SECONDS
+
+    def _invalidate_integrated_live_baselines(self):
+        self.integrated_live_baselines_loaded_at = None
+        self.integrated_live_baseline_epoch += 1
+        self._reset_integrated_live_confirmations()
 
     async def _ensure_integrated_live_baselines(self, targets, force=False):
         async with self.integrated_live_baseline_lock:
+            countries = integrated_live_target_countries(targets)
+            if countries != self.integrated_live_tracked_countries:
+                self.integrated_live_tracked_countries = countries
+                self.integrated_live_official_baselines = {}
+                self._invalidate_integrated_live_baselines()
+
             now = time.monotonic()
             loaded_at = self.integrated_live_baselines_loaded_at
             if (
                 not force
-                and self.integrated_live_official_baselines
-                and isinstance(loaded_at, (int, float))
+                and loaded_at is not None
                 and now - loaded_at < INTEGRATED_LIVE_BASELINE_SECONDS
             ):
                 return True
+            refresh_epoch = self.integrated_live_baseline_epoch
             try:
                 baselines = await asyncio.to_thread(
                     self._fetch_integrated_live_official_baselines,
                     targets,
                 )
+                if (
+                    not baselines
+                    or self.integrated_live_official_baselines.keys() - baselines.keys()
+                ):
+                    raise ValueError("official WCA records omitted known baselines")
             except Exception as exc:
-                print(f"[WARN] Integrated WCA Live baseline refresh failed: {exc}")
-                return bool(self.integrated_live_official_baselines)
-            if not baselines:
-                print(
-                    "[WARN] Integrated WCA Live baseline refresh returned no "
-                    "usable records; candidate detection remains suspended"
-                )
-                return bool(self.integrated_live_official_baselines)
+                self._invalidate_integrated_live_baselines()
+                if not self.integrated_live_baseline_failed:
+                    print(f"[WARN] Integrated WCA Live posting suspended: baseline refresh failed: {exc}")
+                self.integrated_live_baseline_failed = True
+                return False
+
+            if refresh_epoch != self.integrated_live_baseline_epoch:
+                return False
+            now = time.monotonic()
+            resuming = not self._integrated_live_baselines_ready(now)
+            if resuming:
+                self._invalidate_integrated_live_baselines()
+                self.integrated_live_last_full_reconciles.clear()
+            elif baselines != self.integrated_live_official_baselines:
+                self.integrated_live_baseline_epoch += 1
             self.integrated_live_official_baselines = baselines
             self.integrated_live_baselines_loaded_at = now
+            if resuming:
+                print(f"[INFO] Integrated WCA Live official baselines ready: {len(baselines)}")
+            self.integrated_live_baseline_failed = False
             return True
 
     @tasks.loop(seconds=INTEGRATED_LIVE_DISCOVERY_SECONDS)
@@ -1574,13 +1611,9 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         if not targets:
             await self._sync_integrated_live_workers([])
             return
-        self.integrated_live_tracked_countries = {
-            str(country).upper()
-            for target in targets
-            for country in target.get("countries", [])
-            if isinstance(country, str)
-        }
         await self._ensure_integrated_live_baselines(targets)
+        if not self._record_source_enabled("wca_integrated"):
+            return
 
         today = datetime.now(ZoneInfo("UTC")).date()
         payload = await self._fetch_integrated_live_competitions(today)
@@ -1919,8 +1952,13 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         if not self._record_source_enabled("wca_integrated"):
             return
         async with self.integrated_live_state_lock:
+            now = time.monotonic()
             self.integrated_live_achievements[round_key] = achievements
-            self.integrated_live_snapshot_times[round_key] = time.monotonic()
+            self.integrated_live_snapshot_times[round_key] = now
+            if not self._integrated_live_baselines_ready(now):
+                self._reset_integrated_live_confirmations()
+                return
+            baseline_epoch = self.integrated_live_baseline_epoch
             all_achievements = [
                 achievement
                 for round_achievements in self.integrated_live_achievements.values()
@@ -1935,7 +1973,6 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 baselines,
                 self.integrated_live_tracked_countries,
             )
-            now = time.monotonic()
             confirmed_groups, current = reconcile_record_confirmations(
                 records,
                 self.integrated_live_confirmations,
@@ -1969,7 +2006,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self._schedule_integrated_live_confirmation()
         if fresh_confirmed:
             await self._process_confirmed_integrated_live_records(
-                fresh_confirmed
+                fresh_confirmed, baseline_epoch
             )
 
     def _schedule_integrated_live_confirmation(self):
@@ -2005,7 +2042,10 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             if self.integrated_live_confirmation_task is current_task:
                 self.integrated_live_confirmation_task = None
                 self.integrated_live_confirmation_deadline = None
-            if not self._record_source_enabled("wca_integrated"):
+            if (
+                not self._record_source_enabled("wca_integrated")
+                or not self._integrated_live_baselines_ready()
+            ):
                 return
             now = time.monotonic()
             due_rounds = {
@@ -2033,12 +2073,23 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 self.integrated_live_confirmation_task = None
                 self.integrated_live_confirmation_deadline = None
 
-    async def _process_confirmed_integrated_live_records(self, confirmed_groups):
+    def _can_send_integrated_live_records(self, baseline_epoch):
+        return (
+            self._record_source_enabled("wca_integrated")
+            and baseline_epoch == self.integrated_live_baseline_epoch
+            and self._integrated_live_baselines_ready()
+        )
+
+    async def _process_confirmed_integrated_live_records(self, confirmed_groups, baseline_epoch):
         async with self.records_check_lock:
-            if not self._record_source_enabled("wca_integrated"):
+            if not self._can_send_integrated_live_records(baseline_epoch):
                 return
             targets = load_live_record_targets()
-            if not targets:
+            if (
+                not targets
+                or integrated_live_target_countries(targets)
+                != self.integrated_live_tracked_countries
+            ):
                 return
             dedupe_row = load_live_record_dedupe_row()
             target_keys = [
@@ -2094,6 +2145,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                     pending_map,
                     dedupe_row,
                     source="wca_integrated",
+                    integrated_baseline_epoch=baseline_epoch,
                 )
             if is_slot_storage(data):
                 self.integrated_live_slot_baselines = current_slot_baselines(
@@ -2583,6 +2635,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         pending_map,
         dedupe_row,
         source="wca_live",
+        integrated_baseline_epoch=None,
     ):
         for target in targets:
             target_key = str(target.get("key", "")).strip()
@@ -2624,6 +2677,11 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                     print(f"[ERROR] records_channel not found for {target_key}: {channel} ({exc})")
                     continue
 
+            if source == "wca_integrated" and not self._can_send_integrated_live_records(
+                integrated_baseline_epoch
+            ):
+                return
+
             try:
                 reserve_pending_records(
                     dedupe_row,
@@ -2636,6 +2694,17 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 print(f"[ERROR] records pending save failed for {target_key}: {exc}")
                 traceback.print_exc()
                 continue
+
+            if source == "wca_integrated" and not self._can_send_integrated_live_records(
+                integrated_baseline_epoch
+            ):
+                try:
+                    clear_pending_records_after_failed_send(
+                        dedupe_row, pending_map, target_key, send_records
+                    )
+                except Exception as exc:
+                    print(f"[ERROR] stale Integrated reservation cleanup failed for {target_key}: {exc}")
+                return
 
             try:
                 message = await ch.send(embed=q)
@@ -2798,6 +2867,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         if not targets:
             print("[WARN] no official records targets configured")
             return
+        if not await asyncio.to_thread(wca_function.load_countries):
+            return
 
         dedupe_row = load_live_record_dedupe_row()
         target_keys = [
@@ -2814,7 +2885,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             if not target_key:
                 continue
 
-            for region_name, tag in official_record_regions_for_target(target):
+            regions = official_record_regions_for_target(target)
+            for region_name, tag in regions:
                 cache_key = (region_name, tag)
                 if cache_key not in records_cache:
                     try:
@@ -2825,11 +2897,15 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                         )
                     except Exception as exc:
                         print(f"[ERROR] official {tag} check failed for {region_name}: {exc}")
-                        records_cache[cache_key] = []
+                        records_cache[cache_key] = None
 
-                records = records_cache[cache_key]
+            # A missing higher region can turn a WR into a duplicate lower-level post.
+            if any(records_cache[region] is None for region in regions):
+                continue
 
-                for record_group in grouped_record_batches(records):
+            for region in regions:
+                _region_name, tag = region
+                for record_group in grouped_record_batches(records_cache[region]):
                     try:
                         await self._process_official_records(
                             record_group,
