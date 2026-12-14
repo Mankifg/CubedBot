@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 
+from src.hardstorage import MO3
 from src.record_slots import EUROPEAN_ISO2, slot_key
 
 
@@ -135,14 +136,14 @@ def snapshot_to_achievements(snapshot, competition, event_names):
             result.get("round_wcif_id"),
             "result.round_wcif_id",
         )
-        if result_round_id != round_id:
+        if result_round_id != round_id or round_id.split("-")[0] != event_id:
             raise IntegratedLiveContractError(
-                f"result round {result_round_id} does not match snapshot {round_id}"
+                f"result {event_id}/{result_round_id} does not match snapshot {round_id}"
             )
 
         best = result.get("best")
         average = result.get("average")
-        if not isinstance(best, int) or not isinstance(average, int):
+        if type(best) is not int or type(average) is not int:
             raise IntegratedLiveContractError("result best and average must be integers")
 
         attempts = result.get("attempts")
@@ -152,8 +153,8 @@ def snapshot_to_achievements(snapshot, competition, event_names):
         for attempt in attempts:
             if (
                 not isinstance(attempt, dict)
-                or not isinstance(attempt.get("attempt_number"), int)
-                or not isinstance(attempt.get("value"), int)
+                or type(attempt.get("attempt_number")) is not int
+                or type(attempt.get("value")) is not int
             ):
                 raise IntegratedLiveContractError(
                     "attempt must contain integer attempt_number and value"
@@ -164,6 +165,22 @@ def snapshot_to_achievements(snapshot, competition, event_names):
         event_name = event_names.get(event_id)
         if event_name is None:
             continue
+        # A partial edit can temporarily leave totals inconsistent with attempts.
+        # Skip just that scorecard, so a later coherent snapshot starts over.
+        valid = [value for _, value in normalized_attempts if value > 0]
+        if not valid or best != min(valid):
+            continue
+        if average > 0:
+            is_mean = snapshot.get("format") in ("m", "3") or event_id in MO3
+            expected = 3 if is_mean else 5
+            minimum_valid = 3 if is_mean else 4
+            if len(normalized_attempts) != expected or len(valid) < minimum_valid:
+                continue
+            if any(
+                number != index or value == 0
+                for index, (number, value) in enumerate(normalized_attempts, 1)
+            ):
+                continue
         base_result = {
             "attempts": [
                 {"result": value}
@@ -234,23 +251,33 @@ def baselines_from_tagged_records(records):
     return baselines
 
 
-def current_slot_baselines(slots):
-    baselines = {}
+def live_slot_entries(slots):
+    """A bad current mark can keep later confirmed deliveries out of first place."""
     if not isinstance(slots, dict):
-        return baselines
+        return
     for key, entries in slots.items():
         if not isinstance(entries, list):
             continue
-        values = [
-            entry.get("result")
-            for entry in entries
-            if isinstance(entry, dict)
-            and entry.get("current") is True
-            and isinstance(entry.get("result"), int)
-            and entry["result"] > 0
-        ]
-        if values:
-            baselines[str(key)] = min(values)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            value = entry.get("result")
+            if type(value) is not int or value <= 0:
+                continue
+            competition_id = entry.get("competition_id")
+            if not isinstance(competition_id, str):
+                competition_id = None
+            if entry.get("current") is True or (
+                competition_id and entry.get("confirmed_at") and entry.get("deliveries")
+            ):
+                yield str(key), value, competition_id
+
+
+def current_slot_baselines(slots, published_competitions=()):
+    baselines = {}
+    for key, value, competition_id in live_slot_entries(slots):
+        if competition_id not in published_competitions:
+            baselines[key] = min(value, baselines.get(key, value))
     return baselines
 
 

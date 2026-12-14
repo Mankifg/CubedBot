@@ -4,7 +4,7 @@ import importlib.util
 import sys
 import types
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -324,6 +324,31 @@ class LiveRecordDedupeTests(unittest.TestCase):
 
 
 class RecordSourceLinkTests(unittest.TestCase):
+    def test_partial_single_shows_entered_attempts_without_computing_an_average(self):
+        record = make_record("2023TEST01", record_type="single")
+        for event, times, expected in (
+            ("333", [371], "371"),
+            ("333", [371, 400, 0, 0, 0], "371, 400"),
+            ("333", [371, 400, 401, 405], "371, 400, 401, 405"),
+            ("777", [371, 0, 0], "371"),
+            ("333fm", [22], "22"),
+            ("333", [], None),
+        ):
+            with (
+                self.subTest(event=event, times=times),
+                patch.object(LIVE_RECORDS.functions, "convert_to_human_frm",
+                             side_effect=lambda value, event: str(value), create=True),
+                patch.object(LIVE_RECORDS.functions, "avg_of", create=True) as avg,
+            ):
+                record["result"]["round"]["competitionEvent"]["event"]["id"] = event
+                record["result"]["attempts"] = [{"result": value} for value in times]
+                field = LIVE_RECORDS.build_record_embed(record, "wca_integrated").fields[1].value
+                avg.assert_not_called()
+                if expected is None:
+                    self.assertNotIn("SOLVES:", field)
+                else:
+                    self.assertTrue(field.endswith(f"SOLVES: {expected}"), field)
+
     def test_wca_live_links_directly_to_round(self):
         record = make_record("2023GENG02")
         record["result"]["round"]["competitionEvent"]["competition"]["id"] = 42
@@ -587,8 +612,9 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
             300,
         )
 
-    async def test_integrated_etag_304_revalidates_cached_round(self):
+    async def test_integrated_etag_304_revalidates_ordinary_cached_round(self):
         cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        cog.integrated_live_confirmations = {}
         round_key = ("IntegratedTest2026", "333-r1")
         cached = [{"id": "cached"}]
         cog.integrated_live_etags = {round_key: 'W/"etag-1"'}
@@ -614,6 +640,44 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
             round_key,
             cached,
         )
+
+    async def test_integrated_confirmation_refreshes_identity_even_when_etag_is_unchanged(self):
+        cog = self.make_integrated_baseline_cog()
+        key = ("Event2026", "333-r1")
+        cog.integrated_live_competitions = {key[0]: {"id": key[0], "name": "Event"}}
+        cog.integrated_live_confirmations = {"pending": {"round_key": key}}
+        cog.integrated_live_etags = {key: "results-only"}
+        cog.integrated_live_snapshot_cache = {key: [{"id": "stale"}]}
+        cog.integrated_live_snapshot_locks = {}
+        cog._process_integrated_live_achievements = AsyncMock()
+        snapshot = {"id": key[1], "state_hash": "same", "competitors": [], "results": []}
+        cog._integrated_live_get_json = AsyncMock(return_value=(200, snapshot, None))
+        await cog._fetch_integrated_live_snapshot(*key)
+        self.assertEqual(cog._integrated_live_get_json.await_args.kwargs["headers"], {})
+        self.assertNotIn(key, cog.integrated_live_etags)
+        cog._process_integrated_live_achievements.assert_awaited_once_with(key, [])
+
+    async def test_integrated_discovery_timeout_identifies_the_page(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        cog._integrated_live_get_json = AsyncMock(side_effect=asyncio.TimeoutError())
+        with patch.object(LIVE_RECORDS.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+            with self.assertRaisesRegex(TimeoutError, "page 1 timed out twice"):
+                await cog._fetch_integrated_live_competitions(date(2026, 12, 12))
+        self.assertEqual(cog._integrated_live_get_json.await_count, 2)
+        sleep.assert_awaited_once()
+
+    async def test_integrated_discovery_retries_just_the_timed_out_page(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        first = [{"id": "First"}] * LIVE_RECORDS.INTEGRATED_LIVE_DISCOVERY_PAGE_SIZE
+        last = [{"id": "Last"}]
+        cog._integrated_live_get_json = AsyncMock(side_effect=[
+            (200, first, None), asyncio.TimeoutError(), (200, last, None),
+        ])
+        with patch.object(LIVE_RECORDS.asyncio, "sleep", new_callable=AsyncMock):
+            payload = await cog._fetch_integrated_live_competitions(date(2026, 12, 12))
+        self.assertEqual(payload, first + last)
+        calls = cog._integrated_live_get_json.await_args_list
+        self.assertEqual([item.kwargs["params"]["page"] for item in calls], [1, 2, 2])
 
     async def test_integrated_discovery_reads_every_competition_page(self):
         cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
@@ -966,7 +1030,6 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         cog.integrated_live_pause_reason = None
         cog.integrated_live_state_lock = asyncio.Lock()
         cog.integrated_live_achievements = {}
-        cog.integrated_live_snapshot_times = {}
         cog.integrated_live_confirmations = {}
         cog.integrated_live_official_baselines = {"WR:333:average": 400}
         cog.integrated_live_baselines_loaded_at = 0
@@ -983,7 +1046,7 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             LIVE_RECORDS.time,
             "monotonic",
-            side_effect=[0, 180, 181],
+            side_effect=[0, 180, 181, 182],
         ):
             await cog._process_integrated_live_achievements(
                 ("DeqingSmallSpecial2026", "333-r1"),
@@ -997,6 +1060,9 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
             await cog._process_integrated_live_achievements(
                 ("DeqingSmallSpecial2026", "333-r1"),
                 [record],
+            )
+            await cog._process_integrated_live_achievements(
+                ("OtherCompetition2026", "333-r1"), []
             )
 
         cog._process_confirmed_integrated_live_records.assert_awaited_once()
@@ -1018,9 +1084,85 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         cog.integrated_live_confirmation_deadline = None
         cog.integrated_live_last_full_reconciles = {}
         cog.integrated_live_achievements = {}
-        cog.integrated_live_snapshot_times = {}
+        cog.integrated_live_published = set()
+        cog.integrated_live_slots_checked_at = None
         cog._schedule_integrated_live_confirmation = Mock()
         return cog
+
+    async def test_published_results_retire_false_live_limits_without_editing_history(self):
+        cog = self.make_integrated_baseline_cog()
+        cog.integrated_live_baselines_loaded_at = 100
+        cog.integrated_live_official_baselines = {
+            "WR:333bf:single": 1156, "WR:777:single": 8747,
+            "WR:444:single": 1518, "NR:SI:555:average": 4829,
+        }
+        cases = {
+            "WR:333bf:single": ("DandongYaluRiverOpen2026", 237),
+            "WR:777:single": ("SenderoTijuana2026", 6976),
+            "WR:444:single": ("WaterlooAutumn2026", 1313),
+            "NR:SI:555:average": ("ZagrebCubingSeriesIII2026", 4604),
+        }
+        slots = {
+            key: [{"competition_id": cid, "result": value, "current": True}]
+            for key, (cid, value) in cases.items()
+        }
+        row = {"data": {"record_slots": slots, "record_storage_version": 2}}
+        before = copy.deepcopy(row)
+        published = "2024-01-01T10:00:00Z"
+        calendar = [
+            {"id": "WaterlooAutumn2026", "results_posted_at": published},
+            {"id": "ZagrebCubingSeriesIII2026", "results_posted_at": None},
+        ]
+        cog._integrated_live_get_json = AsyncMock(side_effect=[
+            (200, {"id": "DandongYaluRiverOpen2026", "results_posted_at": published}, None),
+            asyncio.TimeoutError(),
+            (200, {"id": "SenderoTijuana2026", "results_posted_at": published}, None),
+        ])
+        with patch.object(LIVE_RECORDS, "load_live_record_dedupe_row", return_value=row) as load:
+            await cog._refresh_integrated_live_slots(calendar)
+            self.assertEqual(cog.integrated_live_slot_baselines, {
+                "WR:777:single": 6976, "NR:SI:555:average": 4604,
+            })
+            await cog._refresh_integrated_live_slots(calendar)
+            load.assert_called_once()
+            cog.integrated_live_baselines_loaded_at = 3700
+            await cog._refresh_integrated_live_slots(calendar)
+        self.assertEqual(cog._integrated_live_get_json.await_count, 3)
+        self.assertEqual(cog.integrated_live_slot_baselines, {"NR:SI:555:average": 4604})
+        self.assertEqual(row, before)
+
+    async def test_discovery_keeps_fresh_or_unverified_live_limits_and_retires_stale_rounds(self):
+        cog = self.make_integrated_baseline_cog()
+        cog.integrated_live_baselines_loaded_at = 100
+        cog.integrated_live_official_baselines = {"WR:444:single": 1518}
+        cog._ensure_integrated_live_baselines = AsyncMock(return_value=True)
+        cog._sync_integrated_live_workers = AsyncMock()
+        now = datetime.now(timezone.utc)
+        dates = {
+            "Published": (now - timedelta(hours=2)).isoformat(),
+            "Fresh": (now - timedelta(minutes=5)).isoformat(),
+            "Invalid": "unknown",
+        }
+        competitions = [
+            {"id": cid, "name": cid, "scoretaking_software": "internal",
+             "start_date": now.date().isoformat(), "end_date": now.date().isoformat(),
+             "results_posted_at": timestamp}
+            for cid, timestamp in dates.items()
+        ]
+        cog._fetch_integrated_live_competitions = AsyncMock(return_value=competitions)
+        entries = [
+            {"current": True, "competition_id": cid, "result": 1313}
+            for cid in dates
+        ]
+        row = {"data": {"record_storage_version": 2, "record_slots": {"WR:444:single": entries}}}
+        with (
+            patch.object(LIVE_RECORDS, "load_live_record_dedupe_row", return_value=row),
+            patch.object(LIVE_RECORDS, "load_live_record_targets", return_value=[{"key": "si"}]),
+        ):
+            await cog._integrated_live_discovery(refresh_states=False)
+        self.assertEqual(cog.integrated_live_published, {"Published"})
+        self.assertEqual(cog.integrated_live_slot_baselines, {"WR:444:single": 1313})
+        cog._sync_integrated_live_workers.assert_awaited_once_with(competitions[1:])
 
     async def test_integrated_baseline_failure_invalidates_queued_delivery(self):
         cog = self.make_integrated_baseline_cog()

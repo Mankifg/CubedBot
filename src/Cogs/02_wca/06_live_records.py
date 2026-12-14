@@ -32,6 +32,7 @@ from src.integrated_live_records import (
     baselines_from_tagged_records,
     classify_achievements,
     current_slot_baselines,
+    live_slot_entries,
     merge_baselines,
     snapshot_to_achievements,
     validate_rounds_payload,
@@ -250,12 +251,21 @@ def format_record_solves(event_id, record_type, times, result_value):
     if event_id == "333mbf":
         return ""
 
+    # Live rounds can still be in progress. Official results also pad unused
+    # attempts with zeros, including rounds that ended at a cutoff.
+    times = [value for value in times if value != 0]
     formatted_times = format_record_attempts(event_id, times)
     if record_type == "average":
         return formatted_times
-    if event_id == "333fm" and times and all(isinstance(time, int) and time > 0 for time in times):
+    expected = 3 if event_id in MEAN_EVENT_IDS else 5
+    if len(times) != expected:
+        return formatted_times
+    if event_id == "333fm" and all(isinstance(time, int) and time > 0 for time in times):
         return f"{sum(times) / len(times):.2f} | {formatted_times}"
-    return f"{functions.convert_to_human_frm(functions.avg_of(times[:], event_id), event_id)} | {formatted_times}"
+    scoring_times = [-1 if value == -2 else value for value in times]
+    # 3BLD uses best-of-five for placement but its record average is an Ao5.
+    average = functions.avg_of(scoring_times, "333" if event_id == "333bf" else event_id)
+    return f"{functions.convert_to_human_frm(average, event_id)} | {formatted_times}"
 
 def event_display_name(event_id):
     return WCA_EVENT_NAMES.get(event_id, event_id)
@@ -1155,7 +1165,7 @@ def build_record_group_embed(records, source=None):
         f"`{format_record_result(event_id, record['type'], record['attemptResult'])}`"
         for record in records
     )
-    if event_id != "333mbf":
+    if solves_value:
         result_lines += f"\n\nSOLVES: {solves_value}"
 
     q.set_field_at(
@@ -1202,7 +1212,6 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self.integrated_live_snapshot_cache = {}
         self.integrated_live_snapshot_locks = {}
         self.integrated_live_achievements = {}
-        self.integrated_live_snapshot_times = {}
         self.integrated_live_confirmations = {}
         self.integrated_live_confirmation_task = None
         self.integrated_live_confirmation_deadline = None
@@ -1214,6 +1223,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self.integrated_live_last_full_reconciles = {}
         self.integrated_live_official_baselines = {}
         self.integrated_live_slot_baselines = {}
+        self.integrated_live_published = set()
+        self.integrated_live_slots_checked_at = None
         self.integrated_live_tracked_countries = set()
         self.integrated_live_baselines_loaded_at = None
         self.integrated_live_baseline_epoch = 0
@@ -1352,7 +1363,6 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self.integrated_live_reconcile_locks.clear()
         self.integrated_live_last_full_reconciles.clear()
         self.integrated_live_achievements.clear()
-        self.integrated_live_snapshot_times.clear()
         self.integrated_live_confirmations.clear()
 
     def _refresh_record_source_states(self):
@@ -1598,7 +1608,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         except IntegratedLiveContractError as exc:
             self._note_integrated_live_contract_error(exc)
         except Exception as exc:
-            print(f"[WARN] Integrated WCA Live discovery failed: {exc}")
+            print(f"[WARN] Integrated WCA Live discovery failed: {str(exc) or type(exc).__name__}")
 
     async def _integrated_live_discovery(self, refresh_states=True):
         if refresh_states:
@@ -1622,21 +1632,84 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             today,
             grace_days=INTEGRATED_LIVE_GRACE_DAYS,
         )
-        await self._sync_integrated_live_workers(active)
+        await self._refresh_integrated_live_slots(payload)
+        # A conflicting live snapshot can survive publication during the
+        # two-day grace period. It must not restore a retired limit.
+        await self._sync_integrated_live_workers([
+            comp for comp in active if comp["id"] not in self.integrated_live_published
+        ])
+
+    async def _refresh_integrated_live_slots(self, competitions):
+        """Retire provisional limits after WCA publishes corrected results."""
+        loaded_at = self.integrated_live_baselines_loaded_at
+        if loaded_at is None or loaded_at == self.integrated_live_slots_checked_at:
+            return
+        row = await asyncio.to_thread(load_live_record_dedupe_row)
+        data = row.get("data")
+        if not is_slot_storage(data):
+            return
+        slots = data["record_slots"]
+        official = self.integrated_live_official_baselines
+        # The discovery response already covers most live deliveries. Look up
+        # older competitions only if a saved result still beats the official one.
+        known = {
+            comp["id"]: comp for comp in competitions
+            if isinstance(comp.get("id"), str)
+        }
+        check_ids = {
+            comp_id for key, value, comp_id in live_slot_entries(slots)
+            if comp_id and value < official.get(key, 0)
+        } - self.integrated_live_published
+        published = set()
+        # Allow one full refresh interval for WCA's record pages to catch up.
+        cutoff = datetime.now(ZoneInfo("UTC")) - timedelta(
+            seconds=INTEGRATED_LIVE_BASELINE_SECONDS
+        )
+        for comp_id in sorted(check_ids):
+            metadata = known.get(comp_id)
+            try:
+                if metadata is None:
+                    _, metadata, _ = await self._integrated_live_get_json(
+                        f"{INTEGRATED_LIVE_API_BASE}/v0/competitions/{quote(comp_id, safe='')}"
+                    )
+                if not isinstance(metadata, dict) or metadata.get("id") != comp_id:
+                    raise ValueError("unexpected competition identity")
+                posted_at = metadata.get("results_posted_at")
+                if isinstance(posted_at, str) and datetime.fromisoformat(posted_at) <= cutoff:
+                    published.add(comp_id)
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError) as exc:
+                print(
+                    f"[WARN] Integrated WCA Live publication check failed for "
+                    f"{comp_id}: {str(exc) or type(exc).__name__}"
+                )
+
+        if self.integrated_live_baselines_loaded_at != loaded_at:
+            return
+        self.integrated_live_published.update(published)
+        self.integrated_live_slots_checked_at = loaded_at
+        self.integrated_live_slot_baselines = current_slot_baselines(
+            slots, self.integrated_live_published
+        )
 
     async def _fetch_integrated_live_competitions(self, today):
         competitions = []
         url = f"{INTEGRATED_LIVE_API_BASE}/v0/competitions"
         for page in range(1, INTEGRATED_LIVE_DISCOVERY_MAX_PAGES + 1):
-            _status, payload, _etag = await self._integrated_live_get_json(
-                url,
-                params={
-                    "start": (today - timedelta(days=7)).isoformat(),
-                    "end": (today + timedelta(days=1)).isoformat(),
-                    "page": page,
-                    "per_page": INTEGRATED_LIVE_DISCOVERY_PAGE_SIZE,
-                },
-            )
+            params = {
+                "start": (today - timedelta(days=7)).isoformat(),
+                "end": (today + timedelta(days=1)).isoformat(),
+                "page": page,
+                "per_page": INTEGRATED_LIVE_DISCOVERY_PAGE_SIZE,
+            }
+            for attempt in range(2):
+                try:
+                    _, payload, _ = await self._integrated_live_get_json(url, params=params)
+                    break
+                except asyncio.TimeoutError as exc:
+                    if attempt:
+                        raise TimeoutError(f"competition list page {page} timed out twice") from exc
+                    # Release the shared request queue for live round updates.
+                    await asyncio.sleep(5)
             if not isinstance(payload, list):
                 raise IntegratedLiveContractError(
                     "competition discovery page must be a list"
@@ -1698,7 +1771,6 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             if round_key[0] != competition_id:
                 continue
             self.integrated_live_achievements.pop(round_key, None)
-            self.integrated_live_snapshot_times.pop(round_key, None)
             self.integrated_live_etags.pop(round_key, None)
             self.integrated_live_snapshot_cache.pop(round_key, None)
             self.integrated_live_snapshot_locks.pop(round_key, None)
@@ -1815,7 +1887,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             except Exception as exc:
                 print(
                     "[WARN] Integrated WCA Live snapshot reconciliation failed "
-                    f"for {competition_id}: {exc}"
+                    f"for {competition_id}: {str(exc) or type(exc).__name__}"
                 )
 
     async def _refresh_integrated_live_rounds(self, competition_id):
@@ -1830,7 +1902,6 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         for round_id in removed_round_ids:
             round_key = (competition_id, round_id)
             self.integrated_live_achievements.pop(round_key, None)
-            self.integrated_live_snapshot_times.pop(round_key, None)
             self.integrated_live_etags.pop(round_key, None)
             self.integrated_live_snapshot_cache.pop(round_key, None)
             self.integrated_live_snapshot_locks.pop(round_key, None)
@@ -1903,7 +1974,13 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         async with snapshot_lock:
             headers = {}
             etag = self.integrated_live_etags.get(round_key)
-            if etag:
+            # WCA's result ETag omits competitor metadata. Confirm the full
+            # identity and country before posting, even for an unchanged time.
+            confirming = any(
+                metadata.get("round_key") == round_key
+                for metadata in self.integrated_live_confirmations.values()
+            )
+            if etag and not confirming:
                 headers["If-None-Match"] = etag
             status, payload, response_etag = (
                 await self._integrated_live_get_json(
@@ -1911,15 +1988,14 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                     f"{quote(competition_id, safe='')}/live/rounds/"
                     f"{quote(round_id, safe='')}",
                     headers=headers,
-                    allow_not_modified=True,
+                    allow_not_modified=bool(headers),
                 )
             )
             if status == 304:
                 cached = self.integrated_live_snapshot_cache.get(round_key)
-                if cached is None:
+                if not headers or cached is None:
                     raise IntegratedLiveContractError(
-                        f"snapshot {competition_id}/{round_id} returned 304 "
-                        "without a cached representation"
+                        f"unexpected 304 for snapshot {competition_id}/{round_id}"
                     )
                 achievements = cached
             else:
@@ -1938,6 +2014,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                     )
                 if response_etag:
                     self.integrated_live_etags[round_key] = response_etag
+                else:
+                    self.integrated_live_etags.pop(round_key, None)
                 self.integrated_live_snapshot_cache[round_key] = achievements
             await self._process_integrated_live_achievements(
                 round_key,
@@ -1954,7 +2032,6 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         async with self.integrated_live_state_lock:
             now = time.monotonic()
             self.integrated_live_achievements[round_key] = achievements
-            self.integrated_live_snapshot_times[round_key] = now
             if not self._integrated_live_baselines_ready(now):
                 self._reset_integrated_live_confirmations()
                 return
@@ -1987,20 +2064,12 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 metadata["round_key"] = record_group[0].get(
                     "_integrated_round_key"
                 )
-            fresh_confirmed = []
-            for record_group in confirmed_groups:
-                fingerprint = record_group_confirmation_fingerprint(record_group)
-                metadata = current.get(fingerprint, {})
-                candidate_round = metadata.get("round_key")
-                first_seen = _confirmation_monotonic(metadata, now)
-                if (
-                    isinstance(candidate_round, tuple)
-                    and self.integrated_live_snapshot_times.get(
-                        candidate_round,
-                        0,
-                    ) >= first_seen + INTEGRATED_LIVE_CONFIRMATION_SECONDS
-                ):
-                    fresh_confirmed.append(record_group)
+            # Reconciliation already checked the elapsed delay. Only this
+            # response can confirm its own round, never another cached round.
+            fresh_confirmed = [
+                group for group in confirmed_groups
+                if group[0].get("_integrated_round_key") == round_key
+            ]
             self.integrated_live_confirmations = current
 
         self._schedule_integrated_live_confirmation()
@@ -2067,7 +2136,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         except IntegratedLiveContractError as exc:
             self._note_integrated_live_contract_error(exc)
         except Exception as exc:
-            print(f"[WARN] Integrated WCA Live confirmation failed: {exc}")
+            print(f"[WARN] Integrated WCA Live confirmation failed: {str(exc) or type(exc).__name__}")
         finally:
             if self.integrated_live_confirmation_task is current_task:
                 self.integrated_live_confirmation_task = None
@@ -2102,7 +2171,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             data = dedupe_row.get("data")
             if is_slot_storage(data):
                 self.integrated_live_slot_baselines = current_slot_baselines(
-                    ensure_record_slots(data)
+                    ensure_record_slots(data), self.integrated_live_published
                 )
 
             async with self.integrated_live_state_lock:
@@ -2149,7 +2218,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 )
             if is_slot_storage(data):
                 self.integrated_live_slot_baselines = current_slot_baselines(
-                    ensure_record_slots(data)
+                    ensure_record_slots(data), self.integrated_live_published
                 )
 
     async def _consume_integrated_live_stream(

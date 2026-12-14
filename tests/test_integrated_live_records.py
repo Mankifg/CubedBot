@@ -132,6 +132,43 @@ class IntegratedLiveRecordsTests(unittest.TestCase):
             [500, 520, 610, 670, 700],
         )
 
+    def test_snapshot_rejects_an_event_swapped_within_the_same_round(self):
+        snapshot = make_snapshot()
+        snapshot["results"][0]["event_id"] = "clock"
+        with self.assertRaises(IntegratedLiveContractError):
+            snapshot_to_achievements(snapshot, COMPETITION, EVENT_NAMES)
+
+    def test_inconsistent_scorecard_drops_out_until_corrected(self):
+        snapshot = make_snapshot()
+        row = snapshot["results"][0]
+        for change in (
+            {"best": 237},
+            {"attempts": row["attempts"][:3]},
+            {"attempts": row["attempts"][:4] + [row["attempts"][0]]},
+            {"attempts": row["attempts"][:4] + [{"attempt_number": 5, "value": 0}]},
+        ):
+            with self.subTest(change=change):
+                snapshot["results"] = [{**row, **change}, row]
+                parsed = snapshot_to_achievements(snapshot, COMPETITION, EVENT_NAMES)
+                self.assertEqual([item["attemptResult"] for item in parsed], [500, 600])
+
+    def test_valid_cutoff_single_and_mean_of_three_are_preserved(self):
+        snapshot = make_snapshot(best=500, average=0)
+        row = snapshot["results"][0]
+        row["attempts"] = row["attempts"][1:2]
+        parsed = snapshot_to_achievements(snapshot, COMPETITION, EVENT_NAMES)
+        self.assertEqual([item["type"] for item in parsed], ["single"])
+
+        snapshot["format"] = "m"
+        snapshot["id"] = row["round_wcif_id"] = "777-r1"
+        row.update(event_id="777", average=600)
+        row["attempts"].extend([
+            {"attempt_number": 2, "value": 600},
+            {"attempt_number": 3, "value": 700},
+        ])
+        parsed = snapshot_to_achievements(snapshot, COMPETITION, {"777": "7x7x7"})
+        self.assertEqual([item["type"] for item in parsed], ["single", "average"])
+
     def test_classifier_uses_highest_moniker_only(self):
         records = classify_achievements(
             [
@@ -201,6 +238,22 @@ class IntegratedLiveRecordsTests(unittest.TestCase):
         })
 
         self.assertEqual(baselines, {"WR:333:single": 320})
+
+    def test_published_misentry_cannot_hide_a_later_unpublished_record(self):
+        key = "WR:444:single"
+        slots = {key: [
+            {"current": False, "result": 1261, "competition_id": "Historical"},
+            {"current": True, "result": 1313, "competition_id": "WaterlooAutumn2026"},
+            {
+                "current": False, "result": 1500, "competition_id": "New",
+                "confirmed_at": "2026-12-14T16:00:00Z", "deliveries": {"si": {}},
+            },
+        ]}
+        self.assertEqual(current_slot_baselines(slots), {key: 1313})
+        published = {"WaterlooAutumn2026"}
+        self.assertEqual(current_slot_baselines(slots, published), {key: 1500})
+        self.assertEqual(current_slot_baselines(slots, published | {"New"}), {})
+        self.assertTrue(slots[key][1]["current"])
 
 
 if __name__ == "__main__":
