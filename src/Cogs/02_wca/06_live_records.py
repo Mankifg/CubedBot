@@ -61,6 +61,12 @@ CUBING_CHINA_GRACE_DAYS = 2
 CUBING_CHINA_TIMEZONE = ZoneInfo("Asia/Shanghai")
 WCA_LIVE_POLL_SECONDS = 300
 WCA_LIVE_CONFIRMATION_SECONDS = 180
+WR_SINGLE_HOLD_SECONDS = 2 * 60 * 60
+WR_SINGLE_RECHECK_SECONDS = 10 * 60
+WR_SINGLE_THRESHOLDS = {
+    "444": 10, "555": 10, "666": 10, "777": 10, "minx": 10,
+    "222": 18, "pyram": 18, "skewb": 18,
+}
 INTEGRATED_LIVE_DISCOVERY_SECONDS = 900
 INTEGRATED_LIVE_SNAPSHOT_SECONDS = 300
 INTEGRATED_LIVE_FULL_RECONCILE_SECONDS = 1800
@@ -572,27 +578,28 @@ def equivalent_record_dedupe_keys(record):
     except (AttributeError, KeyError, TypeError):
         return []
 
+def _record_card_key(record):
+    result = record["result"]
+    round_obj = result["round"]
+    competition_event = round_obj["competitionEvent"]
+    person = result["person"]
+    return (
+        display_tag(record),
+        competition_event["event"]["id"],
+        person.get("wcaId") or canonical_text(person.get("name")),
+        competition_dedupe_key(competition_event["competition"]),
+        str(round_obj.get("id")),
+    )
+
+
 def record_group_key(record):
     try:
-        round_obj = record["result"]["round"]
-        competition_event = round_obj["competitionEvent"]
-        event_id = competition_event["event"]["id"]
-        competition = competition_event["competition"]
-        person = record["result"]["person"]
-        person_id = person.get("wcaId") or canonical_text(person.get("name"))
         attempts = tuple(
             attempt.get("result")
             for attempt in record["result"].get("attempts", [])
             if isinstance(attempt, dict)
         )
-        return (
-            display_tag(record),
-            event_id,
-            person_id,
-            competition_dedupe_key(competition),
-            str(round_obj.get("id")),
-            attempts,
-        )
+        return (*_record_card_key(record), attempts)
     except (AttributeError, KeyError, TypeError):
         return None
 
@@ -665,15 +672,25 @@ def record_group_confirmation_fingerprint(records):
         return None
     return tuple(fingerprint)
 
-def _confirmation_monotonic(value, fallback):
-    if isinstance(value, dict):
-        value = value.get("monotonic")
-    return value if isinstance(value, (int, float)) else fallback
+def _timed_wr_single(group):
+    for record in group:
+        if record["type"] != "single" or _record_tag(record) != "WR":
+            continue
+        event = record["result"]["round"]["competitionEvent"]["event"]["id"]
+        if event in RECORD_TYPES_BY_EVENT and event not in {"333fm", "333mbf"}:
+            return record
+    return None
 
 
-def reconcile_record_confirmations(records, previous, now, delay_seconds):
+def reconcile_record_confirmations(records, previous, now, delay_seconds, *, fresh_round=None):
     """Keep only unchanged candidates and return groups old enough to post."""
     previous = previous if isinstance(previous, dict) else {}
+    # Preserve the outer deadline across edits to the same scorecard. The
+    # shorter confirmation window still belongs to the exact group of results.
+    watched = {
+        state["wr_card"]: state
+        for state in previous.values() if isinstance(state, dict) and "wr_card" in state
+    }
     current = {}
     confirmed = []
 
@@ -681,35 +698,66 @@ def reconcile_record_confirmations(records, previous, now, delay_seconds):
         fingerprint = record_group_confirmation_fingerprint(record_group)
         if fingerprint is None:
             continue
-        previous_value = previous.get(fingerprint)
-        first_seen = _confirmation_monotonic(previous_value, now)
-        first_seen_at = (
-            previous_value.get("first_seen_at")
-            if isinstance(previous_value, dict)
-            else None
-        ) or utc_now_iso()
-        current[fingerprint] = {
-            "monotonic": first_seen,
-            "first_seen_at": first_seen_at,
-        }
-        if now - first_seen >= delay_seconds:
+        state = previous.get(fingerprint)
+        if not isinstance(state, dict):
+            state = {
+                "monotonic": now,
+                "first_seen_at": utc_now_iso(),
+                "check_at": now + delay_seconds,
+            }
+            single = _timed_wr_single(record_group)
+            if single is not None:
+                card = _record_card_key(single)
+                prior = watched.get(card, {})
+                state["wr_card"] = card
+                state["wr_deadline"] = prior.get("wr_deadline", now + WR_SINGLE_HOLD_SECONDS)
+                state["wr_reference"] = prior.get("wr_reference")
+        current[fingerprint] = state
+        if fresh_round is not None:
+            state["round_key"] = record_group[0].get("_integrated_round_key")
+            if state["round_key"] != fresh_round:
+                continue
+        if now - state["monotonic"] >= delay_seconds:
+            state.pop("check_at", None)
             confirmed_at = utc_now_iso()
             for record in record_group:
                 record["_monitor"] = {
-                    "first_seen_at": first_seen_at,
+                    "first_seen_at": state["first_seen_at"],
                     "confirmed_at": confirmed_at,
                 }
             confirmed.append(record_group)
 
     return confirmed, current
 
-def next_confirmation_delay(confirmations, now, delay_seconds):
-    remaining = [
-        delay_seconds - (now - _confirmation_monotonic(value, now))
-        for value in confirmations.values()
-        if now - _confirmation_monotonic(value, now) < delay_seconds
-    ]
-    return max(0, min(remaining)) if remaining else None
+def ready_live_groups(groups, confirmations, baselines, now):
+    """Keep a suspicious single and its paired average together until verified."""
+    ready = []
+    for group in groups:
+        single = _timed_wr_single(group)
+        if single is not None:
+            event = single["result"]["round"]["competitionEvent"]["event"]["id"]
+            value = single["attemptResult"]
+            threshold = WR_SINGLE_THRESHOLDS.get(event, 12)
+            state = confirmations[record_group_confirmation_fingerprint(group)]
+            deadline = state["wr_deadline"]
+            # Losing a baseline mid-hold is not evidence that the score was corrected.
+            baseline = baselines.get(slot_key("WR", event, "single")) or state["wr_reference"]
+            if (
+                now < deadline and baseline and type(value) is int and value > 0
+                and (baseline - value) * 100 >= baseline * threshold
+            ):
+                state["wr_reference"] = baseline
+                # The other sources already refresh at least every five minutes.
+                if "round_key" in state:
+                    state["check_at"] = min(now + WR_SINGLE_RECHECK_SECONDS, deadline)
+                continue
+        ready.append(group)
+    return ready
+
+
+def next_confirmation_delay(confirmations, now):
+    due = [state["check_at"] for state in confirmations.values() if "check_at" in state]
+    return max(0, min(due) - now) if due else None
 
 def already_sent_record(
     dedupe_map,
@@ -1441,7 +1489,6 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         delay = next_confirmation_delay(
             self.wca_live_confirmations,
             time.monotonic(),
-            WCA_LIVE_CONFIRMATION_SECONDS,
         )
         if delay is None:
             return
@@ -1774,7 +1821,14 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             self.integrated_live_etags.pop(round_key, None)
             self.integrated_live_snapshot_cache.pop(round_key, None)
             self.integrated_live_snapshot_locks.pop(round_key, None)
-        self._reset_integrated_live_confirmations()
+        self._discard_removed_round_confirmations()
+
+    def _discard_removed_round_confirmations(self):
+        # A competition leaving discovery must not restart other WR timers.
+        self.integrated_live_confirmations = {
+            key: state for key, state in self.integrated_live_confirmations.items()
+            if state.get("round_key") in self.integrated_live_achievements
+        }
 
     def _reset_integrated_live_confirmations(self):
         self.integrated_live_confirmations.clear()
@@ -1906,7 +1960,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             self.integrated_live_snapshot_cache.pop(round_key, None)
             self.integrated_live_snapshot_locks.pop(round_key, None)
         if removed_round_ids:
-            self._reset_integrated_live_confirmations()
+            self._discard_removed_round_confirmations()
         self.integrated_live_rounds[competition_id] = new_rounds
         if old_round_ids and old_round_ids != set(new_rounds):
             self.integrated_live_round_change_events.setdefault(
@@ -2055,21 +2109,9 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 self.integrated_live_confirmations,
                 now,
                 INTEGRATED_LIVE_CONFIRMATION_SECONDS,
+                fresh_round=round_key,
             )
-            for record_group in grouped_record_batches(records):
-                fingerprint = record_group_confirmation_fingerprint(record_group)
-                metadata = current.get(fingerprint)
-                if not isinstance(metadata, dict):
-                    continue
-                metadata["round_key"] = record_group[0].get(
-                    "_integrated_round_key"
-                )
-            # Reconciliation already checked the elapsed delay. Only this
-            # response can confirm its own round, never another cached round.
-            fresh_confirmed = [
-                group for group in confirmed_groups
-                if group[0].get("_integrated_round_key") == round_key
-            ]
+            fresh_confirmed = ready_live_groups(confirmed_groups, current, baselines, now)
             self.integrated_live_confirmations = current
 
         self._schedule_integrated_live_confirmation()
@@ -2079,12 +2121,14 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             )
 
     def _schedule_integrated_live_confirmation(self):
-        if not self._record_source_enabled("wca_integrated"):
+        if (
+            not self._record_source_enabled("wca_integrated")
+            or not self._integrated_live_baselines_ready()
+        ):
             return
         delay = next_confirmation_delay(
             self.integrated_live_confirmations,
             time.monotonic(),
-            INTEGRATED_LIVE_CONFIRMATION_SECONDS,
         )
         if delay is None:
             return
@@ -2117,14 +2161,16 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             ):
                 return
             now = time.monotonic()
-            due_rounds = {
-                tuple(metadata["round_key"])
-                for metadata in self.integrated_live_confirmations.values()
-                if isinstance(metadata, dict)
-                and isinstance(metadata.get("round_key"), tuple)
-                and now - _confirmation_monotonic(metadata, now)
-                >= INTEGRATED_LIVE_CONFIRMATION_SECONDS
-            }
+            due_rounds = set()
+            for state in self.integrated_live_confirmations.values():
+                if "check_at" in state and state["check_at"] <= now:
+                    due_rounds.add(state["round_key"])
+                    # A failed fetch must neither confirm nor immediately spin.
+                    # A successful same-round snapshot replaces this retry time.
+                    retry = now + WR_SINGLE_RECHECK_SECONDS
+                    if state.get("wr_deadline", 0) > now:
+                        retry = min(retry, state["wr_deadline"])
+                    state["check_at"] = retry
             await asyncio.gather(
                 *(
                     self._fetch_integrated_live_snapshot(*round_key)
@@ -2141,6 +2187,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             if self.integrated_live_confirmation_task is current_task:
                 self.integrated_live_confirmation_task = None
                 self.integrated_live_confirmation_deadline = None
+        self._schedule_integrated_live_confirmation()
 
     def _can_send_integrated_live_records(self, baseline_epoch):
         return (
@@ -2548,10 +2595,11 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         if confirmations is None:
             confirmations = {}
             self.cubing_china_confirmations = confirmations
+        now = time.monotonic()
         confirmed_groups, current = reconcile_record_confirmations(
             records,
             confirmations.get(alias, {}),
-            time.monotonic(),
+            now,
             CUBING_CHINA_CONFIRMATION_SECONDS,
         )
         confirmations[alias] = current
@@ -2570,7 +2618,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             ]
             dedupe_map = ensure_dedupe_map(dedupe_row, target_keys)
             pending_map = ensure_pending_map(dedupe_row, target_keys)
-            for record_group in confirmed_groups:
+            baselines = self._tagged_live_baselines(dedupe_row, now)
+            for record_group in ready_live_groups(confirmed_groups, current, baselines, now):
                 await self._process_wca_live_records(
                     record_group,
                     targets,
@@ -2580,6 +2629,17 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                     source="cubing_china",
                 )
 
+
+    def _tagged_live_baselines(self, dedupe_row, now):
+        # Reuse the delivery read even when Integrated is disabled.
+        slots = dedupe_row["data"].get("record_slots")
+        known = current_slot_baselines(slots, getattr(self, "integrated_live_published", ()))
+        if (
+            getattr(self, "integrated_live_baselines_loaded_at", None) is not None
+            and self._integrated_live_baselines_ready(now)
+        ):
+            return merge_baselines(known, self.integrated_live_official_baselines)
+        return known
 
     @tasks.loop(seconds=WCA_LIVE_POLL_SECONDS)
     async def wca_live_check(self):
@@ -2617,16 +2677,18 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             print(f"[ERROR] wca live record check failed: {exc}")
             return
 
+        now = time.monotonic()
         confirmed_groups, self.wca_live_confirmations = (
             reconcile_record_confirmations(
                 records_snapshot,
                 self.wca_live_confirmations,
-                time.monotonic(),
+                now,
                 WCA_LIVE_CONFIRMATION_SECONDS,
             )
         )
 
-        for records in confirmed_groups:
+        baselines = self._tagged_live_baselines(dedupe_row, now)
+        for records in ready_live_groups(confirmed_groups, self.wca_live_confirmations, baselines, now):
             try:
                 await self._process_wca_live_records(
                     records,

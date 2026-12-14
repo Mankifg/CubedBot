@@ -75,6 +75,100 @@ def make_record(wca_id, tag="WR", record_type="average"):
     }
 
 
+def make_single(event, value, person="2023GENG02"):
+    record = make_record(person, record_type="single")
+    record["result"]["round"]["competitionEvent"]["event"]["id"] = event
+    record["attemptResult"] = value
+    record["result"]["attempts"] = [{"result": value}]
+    return record
+
+
+class LiveWrHoldTests(unittest.TestCase):
+    def check(self, records, now, baselines):
+        groups, self.state = LIVE_RECORDS.reconcile_record_confirmations(
+            records, self.state, now, 180,
+        )
+        return LIVE_RECORDS.ready_live_groups(groups, self.state, baselines, now)
+
+    def setUp(self):
+        self.state = {}
+
+    def test_exact_thresholds_and_one_centisecond_below(self):
+        for event, threshold in (
+            ("444", 10), ("555", 10), ("666", 10), ("777", 10), ("minx", 10),
+            ("333", 12), ("333bf", 12), ("444bf", 12), ("555bf", 12),
+            ("333oh", 12), ("clock", 12), ("sq1", 12), ("fto", 12),
+            ("222", 18), ("pyram", 18), ("skewb", 18),
+        ):
+            with self.subTest(event=event):
+                baseline = {f"WR:{event}:single": 1000}
+                cutoff = 1000 - 10 * threshold
+                held = make_single(event, cutoff)
+                normal = make_single(event, cutoff + 1, "2026TEST02")
+                self.assertEqual(self.check([held, normal], 0, baseline), [])
+                self.assertEqual(self.check([held, normal], 180, baseline), [[normal]])
+
+    def test_ordinary_confirmation_for_non_timed_non_wr_and_missing_baseline(self):
+        for event, tag, kind in (
+            ("333fm", "WR", "single"), ("333mbf", "WR", "single"),
+            ("333", "NR", "single"), ("333", "CR", "single"),
+            ("333", "WR", "average"), ("fto", "WR", "single"),
+        ):
+            with self.subTest(event=event, tag=tag, kind=kind):
+                baseline = {} if event == "fto" else {f"{tag}:{event}:{kind}": 1000}
+                record = make_single(event, 100)
+                record.update(tag=tag, type=kind)
+                self.check([record], 0, baseline)
+                self.assertEqual(self.check([record], 180, baseline), [[record]])
+
+    def test_known_bad_singles_cannot_post_before_two_hours_and_can_disappear(self):
+        for event, prior, bad in (("333bf", 1156, 237), ("777", 8747, 6976), ("444", 1518, 1313)):
+            with self.subTest(event=event):
+                baseline = {f"WR:{event}:single": prior}
+                record = make_single(event, bad)
+                for now in (0, 180, 7199):
+                    self.assertEqual(self.check([record], now, baseline), [])
+                self.assertEqual(self.check([], 7200, baseline), [])
+                self.assertEqual(self.state, {})
+
+    def test_edit_keeps_deadline_but_corrected_normal_record_needs_three_minutes(self):
+        baseline = {"WR:444:single": 1518}
+        self.check([make_single("444", 1313)], 0, baseline)
+        corrected = make_single("444", 1500)
+        self.assertEqual(self.check([corrected], 600, baseline), [])
+        self.assertEqual(self.check([corrected], 779, baseline), [])
+        self.assertEqual(self.check([corrected], 780, baseline), [[corrected]])
+
+    def test_corrected_outlier_keeps_deadline_even_if_reference_disappears(self):
+        baseline = {"WR:444:single": 1518}
+        original = make_single("444", 1313)
+        corrected = make_single("444", 1320)
+        self.check([original], 0, baseline)
+        self.assertEqual(self.check([original], 180, baseline), [])
+        self.assertEqual(self.check([corrected], 900, {}), [])
+        self.assertEqual(self.check([corrected], 7199, {}), [])
+        self.assertEqual(self.check([corrected], 7200, {}), [[corrected]])
+
+    def test_last_minute_edit_still_needs_three_minutes_and_preserves_pair(self):
+        baseline = {"WR:444:single": 1518}
+        self.check([make_single("444", 1313)], 0, baseline)
+        edited = make_single("444", 1314)
+        average = {**edited, "type": "average", "attemptResult": 1600}
+        pair = [edited, average]
+        self.assertEqual(self.check(pair, 7140, baseline), [])
+        self.assertEqual(self.check(pair, 7200, baseline), [])
+        self.assertEqual(self.check(pair, 7320, baseline), [[average, edited]])
+
+    def test_other_person_and_other_round_do_not_inherit_deadline(self):
+        baseline = {"WR:333:single": 300}
+        self.check([make_single("333", 200)], 0, baseline)
+        other = make_single("333", 200, "2026TEST01")
+        later = make_single("333", 200)
+        later["result"]["round"]["id"] += 1
+        self.check([other, later], 7000, baseline)
+        self.assertEqual(self.check([other, later], 7200, baseline), [])
+
+
 class LiveRecordDedupeTests(unittest.TestCase):
     def test_v2_slot_delivery_replaces_flat_dedupe_for_migrated_database(self):
         record = make_record("2023GENG02")
@@ -1024,6 +1118,82 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(cog.integrated_live_pause_reason, "schema changed")
         self.assertEqual(len(scheduled), 1)
+
+    async def test_tagged_sources_use_slot_limits_without_integrated_or_extra_reads(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        cog.record_source_states = dict(LIVE_RECORDS.RECORD_SOURCE_DEFAULTS)
+        cog.records_check_lock = asyncio.Lock()
+        cog.wca_live_confirmations = {}
+        cog._schedule_wca_live_confirmation = Mock()
+        cog._fetch_wca_live_records = Mock(return_value=[make_single("444", 1313)])
+        cog.cubing_china_competitions = {"test": {
+            "alias": "test", "wcaCompetitionId": "Test2026", "name": "Test 2026",
+        }}
+        china = {
+            "eventId": "444", "competitionRoundId": 123, "attempts": [1313],
+            "best": 1313, "regionalSingleRecord": "WR",
+            "competitor": {"name": "Test", "wcaId": "2026TEST01", "regionIso2": "SI"},
+        }
+        cog._process_wca_live_records = AsyncMock()
+        row = {"data": {"record_storage_version": 2, "record_slots": {
+            "WR:444:single": [{"current": True, "result": 1518}],
+        }}}
+        clock = types.SimpleNamespace(monotonic=Mock())
+        with (
+            patch.object(LIVE_RECORDS, "time", clock),
+            patch.object(LIVE_RECORDS, "load_live_record_targets", return_value=[{"key": "si"}]),
+            patch.object(LIVE_RECORDS, "load_live_record_dedupe_row", return_value=row) as load,
+        ):
+            for now in (0, 180, 7199, 7200):
+                clock.monotonic.return_value = now
+                await cog._wca_live_check()
+                await cog._process_cubing_china_results("test", [china])
+                if now < 7200:
+                    cog._process_wca_live_records.assert_not_awaited()
+            self.assertEqual(load.call_count, 7)
+        self.assertEqual(cog._process_wca_live_records.await_count, 2)
+
+    async def test_integrated_rechecks_only_held_round_and_requires_fresh_final_result(self):
+        cog = self.make_integrated_baseline_cog()
+        cog.integrated_live_official_baselines = {"WR:444:single": 1518}
+        cog._process_confirmed_integrated_live_records = AsyncMock()
+        clock = types.SimpleNamespace(monotonic=Mock(return_value=0))
+        key = ("DeqingSmallSpecial2026", "444-r1")
+        record = make_single("444", 1313)
+        record["_integrated_round_key"] = key
+
+        async def refresh(*requested):
+            self.assertEqual(requested, key)
+            await cog._process_integrated_live_achievements(key, [record])
+
+        cog._fetch_integrated_live_snapshot = AsyncMock(side_effect=refresh)
+        with patch.object(LIVE_RECORDS, "time", clock):
+            cog.integrated_live_baselines_loaded_at = 0
+            await refresh(*key)
+            state = cog.integrated_live_confirmations
+            self.assertEqual(LIVE_RECORDS.next_confirmation_delay(state, 0), 180)
+            now = 180
+            while now < 7200:
+                clock.monotonic.return_value = now
+                if now >= 3600:
+                    cog.integrated_live_baselines_loaded_at = 3600
+                await cog._confirm_integrated_live_after(0)
+                delay = LIVE_RECORDS.next_confirmation_delay(cog.integrated_live_confirmations, now)
+                self.assertEqual(delay, min(600, 7200 - now))
+                now += delay
+            clock.monotonic.return_value = 7200
+            await cog._process_integrated_live_achievements(("Other", "444-r1"), [])
+            cog._discard_removed_round_confirmations()
+            cog._process_confirmed_integrated_live_records.assert_not_awaited()
+            cog._fetch_integrated_live_snapshot.side_effect = TimeoutError()
+            await cog._confirm_integrated_live_after(0)
+            cog._process_confirmed_integrated_live_records.assert_not_awaited()
+            self.assertEqual(LIVE_RECORDS.next_confirmation_delay(cog.integrated_live_confirmations, 7200), 600)
+            cog._fetch_integrated_live_snapshot.side_effect = refresh
+            clock.monotonic.return_value = 7800
+            await cog._confirm_integrated_live_after(0)
+            cog._process_confirmed_integrated_live_records.assert_awaited_once()
+            self.assertIsNone(LIVE_RECORDS.next_confirmation_delay(cog.integrated_live_confirmations, 7800))
 
     async def test_integrated_confirmation_requires_fresh_same_round_snapshot(self):
         cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
