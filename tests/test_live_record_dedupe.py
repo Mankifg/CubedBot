@@ -31,7 +31,8 @@ def load_live_records_module():
     )
     spec = importlib.util.spec_from_file_location("live_records_under_test", module_path)
     module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, {
+    # Other tests may already have bound the real country loader on the package.
+    with patch("src.wca_function", fake_wca, create=True), patch.dict(sys.modules, {
         "src.wca_function": fake_wca,
         "src.db": fake_db,
         "src.functions": fake_functions,

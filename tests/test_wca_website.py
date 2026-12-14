@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import requests
 
 from src import wca_countries, wca_official_records
+from src.record_slots import RECORD_TYPES_BY_EVENT
 from src.wca_function import basic, comps
 
 
@@ -26,32 +27,107 @@ def record(country, tag, **extra):
         "person_id": "2026TEST01", "competition_id": "Test2026",
         "country_id": country, "round_id": 321,
         "regional_average_record": tag, "attempts": [400, 440, 500, -1, 500],
+        "best": 400, "average": 480,
         **extra,
     }
 
 
+def record_groups(country, tag):
+    return {
+        event: [
+            record(
+                country, tag, event_id=event, type=kind,
+                value=400 if kind == "single" else 480, regional_single_record=tag,
+            )
+            for kind in kinds
+        ]
+        for event, kinds in RECORD_TYPES_BY_EVENT.items() if event != "fto"
+    }
+
+
 class OfficialRecordsTests(unittest.TestCase):
-    def test_explicit_json_and_public_links_use_separate_regions(self):
+    def setUp(self):
+        self.enterContext(patch.object(wca_official_records, "_fallback_regions", set()))
+        self.log = self.enterContext(patch("builtins.print"))
+
+    def test_api_keeps_ties_and_skips_retired_events_for_all_monitored_regions(self):
         examples = (
-            ("World", "world", record("China", "WR")),
-            ("_Europe", "_Europe", record("Poland", "WR")),
-            ("Slovenia", "SI", record("Slovenia", "NR")),
-            ("Croatia", "HR", record("Croatia", "NR")),
+            ("World", "world", "China", "WR"),
+            ("_Europe", "_Europe", "Poland", "ER"),
+            ("Slovenia", "SI", "Slovenia", "NR"),
+            ("Croatia", "HR", "Croatia", "NR"),
         )
-        for region, page_region, first in examples:
+        for region, page_region, country, tag in examples:
+            groups = record_groups(country, tag)
+            groups["333"].append({**groups["333"][1], "person_id": "2026TEST02"})
+            groups["fto"] = [record(country, tag, event_id="fto")]
+            expected = [row for group in groups.values() for row in group]
+            groups["magic"] = [record(country, tag, event_id="magic", round_id=None)]
             with (
                 self.subTest(region=region),
                 patch.object(wca_countries, "load_countries", return_value=True),
                 patch.object(wca_countries, "c_data", [{"id": "Poland", "iso2": "PL"}]),
-                patch.object(wca_official_records.requests, "get") as get,
+                patch.object(wca_official_records.requests, "get", return_value=response({"records": groups})) as get,
             ):
-                tied = {**first, "person_id": "2026TEST02"}
-                get.return_value = response({"rows": [first, tied]})
-                self.assertEqual(wca_official_records.fetch_official_record_rows(region), [first, tied])
-                self.assertTrue(get.call_args.args[0].endswith("/results/records.json"))
-                self.assertEqual(get.call_args.kwargs["params"]["region"], region)
+                self.assertEqual(wca_official_records.fetch_official_record_rows(region), expected)
+                get.assert_called_once()
+                self.assertTrue(get.call_args.args[0].endswith("/api/v0/results/records"))
+                self.assertEqual(get.call_args.kwargs["params"], {"region": page_region, "show": "mixed"})
                 self.assertIn(f"/results/records?region={page_region}&show=mixed",
                               wca_official_records.records_page_url(region))
+        self.log.assert_not_called()
+
+    def test_other_country_uses_iso2_then_legacy_name_and_validates_country_id(self):
+        country = {"id": "USA", "name": "United States", "iso2": "US"}
+        row = record("USA", "NR")
+        with (
+            patch.object(wca_countries, "load_countries", return_value=True),
+            patch.object(wca_countries, "c_data", [country]),
+            patch.object(wca_official_records.requests, "get", side_effect=[
+                response({"records": {"333": [record("Canada", "NR")]}}),
+                response({"rows": [row]}),
+            ]) as get,
+        ):
+            self.assertEqual(wca_official_records.fetch_official_record_rows("United States"), [row])
+            self.assertEqual([call.kwargs["params"]["region"] for call in get.call_args_list],
+                             ["US", "United States"])
+
+    def test_bad_api_uses_only_the_validated_legacy_snapshot(self):
+        groups = record_groups("Slovenia", "NR")
+        legacy = [row for group in groups.values() for row in group]
+        bad_groups = (
+            None, [], {}, {"333": groups["333"]}, {**groups, "333": None},
+            {**groups, "333": groups["444"]},
+            {**groups, "333": [*groups["333"], record("Croatia", "NR")]},
+            {**groups, "333": [*groups["333"], record("Slovenia", "NR", average=490)]},
+            {**groups, "333": [*groups["333"], record("Slovenia", "NR", value=490, average=490)]},
+            {**groups, "333": [*groups["333"], record("Slovenia", "NR", round_id=None)]},
+        )
+        for failure in (
+            requests.Timeout(), response(None, status=403), response(None, content_type="text/html"),
+            *(response({"records": bad}) for bad in bad_groups),
+        ):
+            with self.subTest(failure=failure), patch.object(
+                wca_official_records.requests, "get", side_effect=[failure, response({"rows": legacy})],
+            ) as get:
+                self.assertEqual(wca_official_records.fetch_official_record_rows("Slovenia"), legacy)
+                self.assertEqual(get.call_count, 2)
+                self.assertTrue(get.call_args.args[0].endswith("/results/records.json"))
+                self.assertEqual(get.call_args.kwargs["params"], {"region": "Slovenia", "show": "mixed"})
+        self.log.assert_called_once()
+
+    def test_api_is_retried_after_fallback_and_logs_the_next_outage(self):
+        groups = record_groups("China", "WR")
+        rows = [row for group in groups.values() for row in group]
+        with patch.object(wca_official_records.requests, "get", side_effect=[
+            requests.Timeout(), response({"rows": rows}), response({"records": groups}),
+            requests.Timeout(), response({"rows": rows}),
+        ]) as get:
+            for _ in range(3):
+                self.assertEqual(wca_official_records.fetch_official_record_rows("World"), rows)
+        self.assertEqual(get.call_count, 5)
+        self.assertEqual(get.call_args.kwargs["params"]["region"], "World")
+        self.assertEqual(self.log.call_count, 2)
 
     def test_bad_record_responses_are_rejected(self):
         cases = (
@@ -61,6 +137,7 @@ class OfficialRecordsTests(unittest.TestCase):
             (response({"records": {"333": []}}), "no usable"),
             (response({"rows": [record("Slovenia", "NR", value=True)]}), "malformed"),
             (response({"rows": [record("Slovenia", "NR", attempts=[None])]}), "malformed"),
+            (response({"rows": [record("Slovenia", "NR")]}), "incomplete"),
             (response({"rows": [record("Croatia", "NR")]}), "outside the requested region"),
         )
         for reply, message in cases:
