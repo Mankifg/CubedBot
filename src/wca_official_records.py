@@ -122,11 +122,16 @@ def _validated_rows(rows, region, country_ids, tags):
         ):
             raise ValueError(f"WCA returned a malformed record result for {region}")
 
+        tag = row.get(f"regional_{kind}_record")
         if (
-            (tags is not None and row.get(f"regional_{kind}_record") not in tags)
+            (tags is not None and tag not in tags)
             or (country_ids is not None and row["country_id"] not in country_ids)
         ):
-            raise ValueError(f"WCA returned a record outside the requested region {region}")
+            raise ValueError(
+                f"WCA returned a record outside the requested region {region}: "
+                f"{row['event_id']} {kind}, round={round_id}, "
+                f"tag={tag!r:.16}, country={row['country_id']!r:.48}"
+            )
 
         # A current snapshot can contain ties, but never a progression of old records.
         key = (row["event_id"], kind)

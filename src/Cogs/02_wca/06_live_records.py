@@ -1918,7 +1918,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                         print(
                             "[WARN] Integrated WCA Live stream reconnect "
                             f"{competition_id} after failure "
-                            f"{warning_failures}: {exc}"
+                            f"{warning_failures}: {str(exc) or type(exc).__name__}"
                         )
                     delay = min(60, 2 ** min(max(backoff_failures, 1), 5))
                     await asyncio.sleep(delay + random.random())
@@ -2452,7 +2452,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                     if should_warn:
                         print(
                             f"[WARN] Cubing China live stream reconnect {alias} "
-                            f"after failure {warning_failures}: {exc}"
+                            f"after failure {warning_failures}: {str(exc) or type(exc).__name__}"
                         )
                     delay = min(
                         60,
@@ -2471,7 +2471,10 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                print(f"[WARN] Cubing China record snapshot failed for {alias}: {exc}")
+                print(
+                    f"[WARN] Cubing China record snapshot failed for {alias}: "
+                    f"{str(exc) or type(exc).__name__}"
+                )
 
     async def _fetch_cubing_china_snapshot(self, alias):
         snapshot_locks = getattr(self, "cubing_china_snapshot_locks", None)

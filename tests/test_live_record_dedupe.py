@@ -525,6 +525,21 @@ class RecordSourceLinkTests(unittest.TestCase):
 
 
 class CubingChinaEventTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_snapshot_timeout_logs_the_type_and_retries(self):
+        cog = object.__new__(LIVE_RECORDS.liveRecordsCog)
+        cog.cubing_china_competitions = {"test": {}}
+        cog._fetch_cubing_china_snapshot = AsyncMock(side_effect=[
+            TimeoutError(), asyncio.CancelledError(),
+        ])
+        with (
+            patch.object(LIVE_RECORDS.asyncio, "sleep", new_callable=AsyncMock),
+            patch("builtins.print") as log,
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await cog._cubing_china_snapshot_loop("test")
+        log.assert_called_once_with("[WARN] Cubing China record snapshot failed for test: TimeoutError")
+        self.assertEqual(cog._fetch_cubing_china_snapshot.await_count, 2)
+
     def test_stable_stream_disconnect_reconnects_without_warning(self):
         self.assertEqual(
             LIVE_RECORDS.cubing_china_stream_failure_state(4, 7, 60),

@@ -57,25 +57,21 @@ class resultsCog(commands.Cog, name="results command"):
 
         final_data = {}
 
-        for event_id, value in important_data.items():
-
-            important_data[event_id] = functions.add_avg(important_data[event_id])
-
-            important_data[event_id] = sorted(
-                important_data[event_id], key=lambda x: x["data"][0]["avg"]
-            )
-
-            # if same avg sort by best time
-            important_data[event_id] = functions.fix_same_avg(important_data[event_id])
-
-            # filter dnfs
-            important_data[event_id] = [
-                item
-                for item in important_data[event_id]
+        for event_id, entries in important_data.items():
+            # Exclude DNFs before breaking ties: an all-DNF entry has no best time.
+            ranked = [
+                item for item in functions.add_avg(entries)
                 if item["data"][0]["avg"] != -1
             ]
+            if not ranked:
+                continue
 
-            final_data.update({event_id: important_data[event_id]})
+            ranked.sort(key=lambda item: item["data"][0]["avg"])
+            final_data[event_id] = functions.fix_same_avg(ranked)
+
+        if not final_data:
+            await ctx.respond("Ta teden še ni veljavnih rezultatov.", ephemeral=True)
+            return
 
         user_points = []
 

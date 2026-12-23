@@ -129,6 +129,16 @@ class OfficialRecordsTests(unittest.TestCase):
         self.assertEqual(get.call_args.kwargs["params"]["region"], "World")
         self.assertEqual(self.log.call_count, 2)
 
+    def test_wrong_world_tag_identifies_the_round_and_still_rejects_both_feeds(self):
+        row = record("Poland", "ER")
+        detail = "World: 333 average, round=321, tag='ER', country='Poland'"
+        with patch.object(wca_official_records.requests, "get", side_effect=[
+            response({"records": {"333": [row]}}), response({"rows": [row]}),
+        ]), self.assertRaisesRegex(ValueError, detail):
+            wca_official_records.fetch_official_record_rows("World")
+        self.assertIn(detail, self.log.call_args.args[0])
+        self.assertNotIn(row["person_id"], self.log.call_args.args[0])
+
     def test_bad_record_responses_are_rejected(self):
         cases = (
             (response(None, content_type="text/html"), "non-JSON"),
