@@ -6,7 +6,7 @@ from discord.ext import commands
 import src.db as db
 import src.hardstorage as hardstorage
 import src.wca_function as wca_function
-from src.guild_access import both_guild_ids
+from src.guild_access import shared_guild_ids
 
 from datetime import datetime as dt, timedelta, timezone
 
@@ -109,7 +109,7 @@ class compCog(commands.Cog, name="comp command"):
         name="comp",
         usage="(id)",
         description="Show details for a WCA competition.",
-        guild_ids=both_guild_ids(),
+        guild_ids=shared_guild_ids(),
     )
     @commands.cooldown(1, 2, commands.BucketType.member)
     async def comp(self, ctx, id):

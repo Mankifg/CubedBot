@@ -5,7 +5,7 @@ from discord.ext import commands
 
 import src.functions as functions
 import src.hardstorage as hs
-from src.guild_access import primary_guild_id, croatian_guild_id
+from src.guild_access import national_records_country, shared_guild_ids
 from src.wca_official_records import fetch_official_record_rows, records_page_url
 
 
@@ -83,22 +83,6 @@ EVENT_GROUPS = {
 
 
 EVENT_CHOICES = list(EVENT_LABEL_TO_ID.keys())
-
-
-def _nr_guild_ids():
-    guild_ids = []
-    for guild_id in (primary_guild_id(), croatian_guild_id()):
-        if guild_id is not None and guild_id not in guild_ids:
-            guild_ids.append(guild_id)
-    return guild_ids
-
-
-def _default_country_for_guild(guild_id):
-    if guild_id == croatian_guild_id():
-        return ("HR", "Croatia")
-    if guild_id == primary_guild_id():
-        return ("SI", "Slovenia")
-    return ("SI", "Slovenia")
 
 
 def _format_best_value(event_id, rank_type, value):
@@ -232,7 +216,7 @@ class nrCog(commands.Cog, name="national records command"):
     @discord.command(
         name="nr",
         description="Show current national records.",
-        guild_ids=_nr_guild_ids(),
+        guild_ids=shared_guild_ids(),
     )
     @discord.option(
         name="event",
@@ -244,7 +228,7 @@ class nrCog(commands.Cog, name="national records command"):
     async def nr(self, ctx, event):
         await ctx.defer()
 
-        _country_iso2, country_name = _default_country_for_guild(getattr(ctx, "guild_id", None))
+        country_name = national_records_country(getattr(ctx, "guild_id", None))
 
         selected_event = EVENT_LABEL_TO_ID.get(event, None)
         if event in EVENT_GROUPS:

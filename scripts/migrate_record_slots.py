@@ -19,9 +19,7 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-load_dotenv(ROOT / ".env")
-
-from src import db, wca_countries  # noqa: E402
+from src import wca_countries  # noqa: E402
 from src.cubing_china_records import (  # noqa: E402
     CUBING_CHINA_API_BASE,
     active_wca_competitions,
@@ -564,6 +562,9 @@ def main():
         return
     if not args.live_baseline:
         raise SystemExit("--live-baseline is required for plan/apply")
+
+    load_dotenv(ROOT / ".env")
+    from src import db
 
     source_row = db.load_second_table_idd(4)
     config_row = db.load_second_table_idd(3)

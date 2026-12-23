@@ -56,6 +56,7 @@ class OfficialRecordsTests(unittest.TestCase):
             ("_Europe", "_Europe", "Poland", "ER"),
             ("Slovenia", "SI", "Slovenia", "NR"),
             ("Croatia", "HR", "Croatia", "NR"),
+            ("Serbia", "RS", "Serbia", "NR"),
         )
         for region, page_region, country, tag in examples:
             groups = record_groups(country, tag)
@@ -76,6 +77,20 @@ class OfficialRecordsTests(unittest.TestCase):
                 self.assertIn(f"/results/records?region={page_region}&show=mixed",
                               wca_official_records.records_page_url(region))
         self.log.assert_not_called()
+
+    def test_serbia_allows_unset_blind_records_but_rejects_missing_established_records(self):
+        groups = record_groups("Serbia", "NR")
+        del groups["555bf"]
+        groups["444bf"] = groups["444bf"][:1]
+        rows = [row for group in groups.values() for row in group]
+        self.assertEqual(len(rows), 30)
+        with patch.object(wca_official_records.requests, "get", side_effect=[
+            response({"records": groups}), requests.Timeout(), response({"rows": rows[1:]}),
+        ]) as get:
+            self.assertEqual(wca_official_records.fetch_official_record_rows("Serbia"), rows)
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                wca_official_records.fetch_official_record_rows("Serbia")
+        self.assertEqual(get.call_args.kwargs["params"]["region"], "Serbia")
 
     def test_other_country_uses_iso2_then_legacy_name_and_validates_country_id(self):
         country = {"id": "USA", "name": "United States", "iso2": "US"}
@@ -214,7 +229,9 @@ def load_userfinder():
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {
         "src.db": types.ModuleType("src.db"),
-        "src.guild_access": types.SimpleNamespace(both_guild_ids=lambda: [1, 2]),
+        "src.guild_access": types.SimpleNamespace(
+            shared_guild_ids=lambda: [1, 2], serbian_guild=lambda: None,
+        ),
     }):
         spec.loader.exec_module(module)
     return module
@@ -290,6 +307,19 @@ class UserfinderTests(unittest.IsolatedAsyncioTestCase):
         fields = self.channel.send.await_args.kwargs["embed"].fields
         self.assertEqual(len(fields), 3)
         self.assertEqual(fields[1].value, "Ni rezultatov.")
+
+    async def test_wrong_serbian_channel_cannot_break_other_weekly_deliveries(self):
+        rs = {"key": "rs", "guild_id": 3, "country": "RS", "language": "en", "channel": "33"}
+        wrong = types.SimpleNamespace(id=33, guild=types.SimpleNamespace(id=1), send=AsyncMock())
+        self.cog.bot.get_channel.side_effect = {33: wrong, 11: self.channel}.__getitem__
+        with (
+            patch.object(self.module.wca_function, "find_by_date_range", return_value=[]),
+            patch("builtins.print") as log,
+        ):
+            await self.run_weekly([rs, self.target])
+        wrong.send.assert_not_awaited()
+        self.channel.send.assert_awaited_once()
+        self.assertIn("failed for rs", log.call_args_list[0].args[0])
 
     async def test_successful_manual_scan_sends_complete_results_after_retry(self):
         with (

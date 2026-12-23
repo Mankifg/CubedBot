@@ -2,7 +2,7 @@ import discord
 from discord.ext import commands
 import time
 import subprocess
-from src.guild_access import both_guild_ids
+from src.guild_access import shared_guild_ids
 
 
 BUILD_COMMITS_URL = "https://github.com/Mankifg/CubedBot/commits/main/"
@@ -41,7 +41,7 @@ class PingCog(commands.Cog, name="pping command"):
         name="ping",
         usage="",
         description="Display the bot's ping.",
-        guild_ids=both_guild_ids(),
+        guild_ids=shared_guild_ids(),
     )
     @commands.cooldown(1, 2, commands.BucketType.member)
     async def ping(self, ctx):

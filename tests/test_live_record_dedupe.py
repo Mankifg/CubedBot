@@ -20,6 +20,7 @@ def load_live_records_module():
     fake_functions = types.ModuleType("src.functions")
     fake_guild_access = types.ModuleType("src.guild_access")
     fake_guild_access.primary_guild_ids = lambda: [123]
+    fake_guild_access.serbian_guild = lambda: None
     fake_guild_access.ensure_primary_guild = AsyncMock(return_value=True)
 
     module_path = (
@@ -1388,6 +1389,41 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await cog._ensure_integrated_live_baselines([], force=True))
         self.assertFalse(cog._integrated_live_baselines_ready())
         self.assertEqual(cog.integrated_live_official_baselines["ER:333:average"], 430)
+
+    async def test_serbian_feed_failure_only_disables_serbian_national_classification(self):
+        cog = self.make_integrated_baseline_cog()
+        targets = [{"countries": ["SI", "HR", "RS"]}]
+        regions = {"SI": "Slovenia", "HR": "Croatia", "RS": "Serbia"}
+        cog.integrated_live_tracked_countries = set(regions)
+        key = "NR:RS:333:single"
+        cog.integrated_live_official_baselines = {key: 400}
+        cog.integrated_live_slot_baselines = {key: 390}
+
+        def records_for_region(region, tag):
+            if region == "Serbia":
+                raise ValueError("unavailable")
+            records = []
+            for event, kinds in LIVE_RECORDS.RECORD_TYPES_BY_EVENT.items():
+                for kind in kinds:
+                    record = make_record("2023TEST01", tag, kind)
+                    result = record["result"]
+                    result["person"]["country"]["iso2"] = "HR" if region == "Croatia" else "SI"
+                    result["round"]["competitionEvent"]["event"]["id"] = event
+                    records.append(record)
+            return records
+
+        with (
+            patch.object(LIVE_RECORDS, "country_name_from_iso2", side_effect=regions.get),
+            patch.object(LIVE_RECORDS, "fetch_official_records", side_effect=records_for_region),
+            patch("builtins.print"),
+        ):
+            self.assertTrue(await cog._ensure_integrated_live_baselines(targets, force=True))
+        baselines = cog._integrated_classification_baselines()
+        self.assertNotIn(key, baselines)
+        for prefix in ("WR", "ER", "NR:SI", "NR:HR"):
+            self.assertIn(f"{prefix}:333:single", baselines)
+        cog.integrated_live_official_baselines[key] = 400
+        self.assertEqual(cog._integrated_classification_baselines()[key], 390)
 
     async def test_integrated_blocks_cold_start_and_expired_baselines_even_with_slots(self):
         cog = self.make_integrated_baseline_cog()

@@ -1,3 +1,6 @@
+from dataclasses import dataclass
+from functools import cache
+
 import discord
 
 import src.db as db
@@ -40,12 +43,53 @@ def primary_guild_ids():
     return [guild_id]
 
 
-def both_guild_ids():
+@dataclass(frozen=True)
+class SerbianGuild:
+    guild_id: int
+    records_channel: int
+    userfinder_channel: int
+
+
+@cache
+def serbian_guild():
+    # Register commands and enable both targets together at the next startup.
+    # Older builds ignore this entire block, even if configured before rollout.
+    data = _load_guild_config()
+    config = data.get("serbia")
+    if config is None:
+        return None
+    try:
+        ids = [
+            int(str(config[key])) for key in ("guild_id", "records_channel", "userfinder_channel")
+        ]
+        if not all(0 < value < 2**64 for value in ids) or ids[0] in ids[1:]:
+            raise ValueError
+        if str(ids[0]) in {
+            str(data.get("primary_guild_id")), str(data.get("croatian_guild_id")),
+        }:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        print("[WARN] Invalid Serbian guild configuration, skipping Serbia")
+        return None
+    return SerbianGuild(*ids)
+
+
+def shared_guild_ids():
     guild_ids = []
-    for guild_id in (primary_guild_id(), croatian_guild_id()):
+    serbia = serbian_guild()
+    for guild_id in (primary_guild_id(), croatian_guild_id(), serbia.guild_id if serbia else None):
         if guild_id is not None and guild_id not in guild_ids:
             guild_ids.append(guild_id)
     return guild_ids
+
+
+def national_records_country(guild_id):
+    serbia = serbian_guild()
+    if serbia and guild_id == serbia.guild_id:
+        return "Serbia"
+    if guild_id is not None and guild_id == croatian_guild_id():
+        return "Croatia"
+    return "Slovenia"
 
 
 async def ensure_primary_guild(ctx, bot):

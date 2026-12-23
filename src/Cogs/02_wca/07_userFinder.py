@@ -13,7 +13,7 @@ import src.db as db
 from src.hardstorage import *
 
 import src.wca_function as wca_function
-from src.guild_access import both_guild_ids
+from src.guild_access import serbian_guild, shared_guild_ids
 
 COMP_URL = "https://www.worldcubeassociation.org/competitions/{}"
 REGISTERED_URL = "https://www.worldcubeassociation.org/api/v1/competitions/{}/registrations"
@@ -113,7 +113,14 @@ def _load_weekly_targets():
 
     targets = data.get("userfinder_targets")
     if isinstance(targets, list):
-        return [target for target in targets if isinstance(target, dict)]
+        targets = [target for target in targets if isinstance(target, dict)]
+        serbia = serbian_guild()
+        if serbia and not any(target.get("key") == "rs" for target in targets):
+            targets.append({
+                "key": "rs", "guild_id": serbia.guild_id, "channel": serbia.userfinder_channel,
+                "country": "RS", "language": "en",
+            })
+        return targets
 
     if isinstance(data.get("userfinder_channel"), str):
         return [{
@@ -140,6 +147,10 @@ class userfinderCog(commands.Cog, name="userfinder command"):
     def _resolve_manual_language(self, guild_id):
         if guild_id is None:
             return "sl"
+
+        serbia = serbian_guild()
+        if serbia and guild_id == serbia.guild_id:
+            return "en"
 
         for target in _load_weekly_targets():
             channel = target.get("channel")
@@ -257,6 +268,8 @@ class userfinderCog(commands.Cog, name="userfinder command"):
         channel = self.bot.get_channel(channel_id)
         if channel is None:
             channel = await self.bot.fetch_channel(channel_id)
+        if target.get("guild_id") and getattr(channel.guild, "id", None) != target["guild_id"]:
+            raise ValueError("Userfinder channel belongs to another guild")
         return channel, self._result_embeds(meta, count, elapsed, start_date, end_date)
 
     @tasks.loop(time=datetime.time(hour=16, minute=0, tzinfo=datetime.timezone.utc))
@@ -282,18 +295,19 @@ class userfinderCog(commands.Cog, name="userfinder command"):
             competitions, target_meta, elapsed = await self._scan_weekly_targets(
                 targets, start_date, end_date
             )
-            deliveries = []
+            # A complete scan is shared. A missing channel must only affect its own guild.
             for target in targets:
                 target_key = target["key"].strip()
-                channel, embeds = await self._prepare_weekly_delivery(
-                    target, target_meta[target_key], len(competitions),
-                    elapsed, start_date, end_date,
-                )
-                deliveries.append((target_key, channel, embeds))
-            for target_key, channel, embeds in deliveries:
-                for embed in embeds:
-                    await channel.send(embed=embed)
-                print(f"[INFO] weekly_userfinder sent target {target_key} to channel {channel.id}")
+                try:
+                    channel, embeds = await self._prepare_weekly_delivery(
+                        target, target_meta[target_key], len(competitions),
+                        elapsed, start_date, end_date,
+                    )
+                    for embed in embeds:
+                        await channel.send(embed=embed)
+                    print(f"[INFO] weekly_userfinder sent target {target_key} to channel {channel.id}")
+                except Exception as exc:
+                    print(f"[ERROR] weekly_userfinder failed for {target_key}: {exc}")
 
             self._last_weekly_run = run_key
         except Exception as exc:
@@ -313,7 +327,7 @@ class userfinderCog(commands.Cog, name="userfinder command"):
         name="userfinder",
         usage="(nationality) [start date: YYYY-MM-DD] [end date: YYYY-MM-DD]",
         description="Given nationality and time frame finds competitors who are competing",
-        guild_ids=both_guild_ids(),
+        guild_ids=shared_guild_ids(),
     )
     @commands.cooldown(1, 2, commands.BucketType.member)
     async def userFinder(

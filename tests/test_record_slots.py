@@ -76,6 +76,18 @@ class RecordSlotTests(unittest.TestCase):
             )
         self.assertEqual(slots["NR:HR:333:average"], [])
 
+    def test_serbian_world_record_does_not_activate_serbia_before_setup(self):
+        record = make_record(country="RS", tag="WR")
+        for countries, expected_size in ((("SI", "HR"), 140), (("SI", "HR", "RS"), 175)):
+            slots = record_slots.empty_record_slots(countries)
+            record_slots.record_delivery(slots, "si", record, "wca_live")
+            self.assertEqual(len(slots), expected_size)
+            self.assertTrue(slots["WR:444:average"])
+            self.assertTrue(slots["ER:444:average"])
+            if "RS" in countries:
+                self.assertTrue(slots["NR:RS:444:average"])
+                self.assertFalse(record_slots.already_delivered(slots, "rs", {**record, "tag": "NR"}))
+
     def test_delivery_is_target_specific_across_highest_monikers(self):
         slots = record_slots.empty_record_slots()
         world = make_record(

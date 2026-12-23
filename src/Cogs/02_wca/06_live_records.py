@@ -24,7 +24,7 @@ from src.cubing_china_records import (
     active_wca_competitions,
     live_result_to_records,
 )
-from src.guild_access import primary_guild_ids
+from src.guild_access import primary_guild_ids, serbian_guild
 from src.integrated_live_records import (
     INTEGRATED_LIVE_API_BASE,
     IntegratedLiveContractError,
@@ -48,7 +48,15 @@ from src.record_slots import (
     slot_key,
     utc_now_iso,
 )
-from src.wca_official_records import fetch_official_record_rows, records_page_url
+from src.wca_official_records import (
+    SERBIA_REQUIRED_RECORDS,
+    fetch_official_record_rows,
+    records_page_url,
+)
+
+SERBIA_REQUIRED_SLOTS = {
+    slot_key("NR", event, kind, "RS") for event, kind in SERBIA_REQUIRED_RECORDS
+}
 
 MEAN_EVENT_IDS = {"444bf", "555bf", "333fm", "666", "777"}
 CUBING_CHINA_ENABLED = os.getenv(
@@ -305,7 +313,35 @@ def load_live_record_targets():
     targets = data.get("records_targets")
     if not isinstance(targets, list):
         return []
-    return [target for target in targets if isinstance(target, dict)]
+    targets = [target for target in targets if isinstance(target, dict)]
+    serbia = serbian_guild()
+    if serbia and not any(target.get("key") == "rs" for target in targets):
+        targets.append({
+            "key": "rs", "guild_id": serbia.guild_id, "channel": serbia.records_channel,
+            "countries": ["RS"], "include_wr": False, "include_er": False,
+        })
+    return targets
+
+
+def record_destination_ready(target, channel, dedupe_row):
+    if target.get("key") != "rs":
+        return True
+    guild = getattr(channel, "guild", None)
+    if not target.get("guild_id") or getattr(guild, "id", None) != target["guild_id"]:
+        print("[ERROR] Refusing Serbian record delivery outside the configured guild")
+        return False
+    data = dedupe_row.get("data")
+    slots = data["record_slots"] if is_slot_storage(data) else {}
+    for key in SERBIA_REQUIRED_SLOTS:
+        entries = slots.get(key)
+        if not isinstance(entries, list) or not any(
+            isinstance(entry, dict) and isinstance(entry.get("deliveries"), dict)
+            and isinstance(entry["deliveries"].get("rs"), dict)
+            for entry in entries
+        ):
+            print(f"[ERROR] Refusing Serbian record delivery without initial history for {key}")
+            return False
+    return True
 
 def normalize_record_source_states(data):
     configured = data.get("record_sources") if isinstance(data, dict) else None
@@ -1561,14 +1597,25 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         for country_iso2 in sorted(integrated_live_target_countries(targets)):
             country_name = country_name_from_iso2(country_iso2)
             if not country_name:
+                if country_iso2 == "RS":
+                    print("[WARN] Skipping Integrated Serbian NRs: unresolved country")
+                    continue
                 raise ValueError(f"unresolved record country {country_iso2}")
             regions.append((country_name, "NR", country_iso2))
 
         baselines = {}
         for region_name, tag, country_iso2 in regions:
-            regional = baselines_from_tagged_records(
-                fetch_official_records(region_name, tag)
-            )
+            try:
+                regional = baselines_from_tagged_records(
+                    fetch_official_records(region_name, tag)
+                )
+                if country_iso2 == "RS" and not SERBIA_REQUIRED_SLOTS.issubset(regional):
+                    raise ValueError("incomplete Serbian records")
+            except (requests.RequestException, ValueError) as exc:
+                if country_iso2 != "RS":
+                    raise
+                print(f"[WARN] Skipping Integrated Serbian NRs: {exc}")
+                continue
             if not regional:
                 raise ValueError(f"missing Integrated WCA Live baselines for {region_name}")
             if country_iso2 is None or country_iso2 in {"SI", "HR"}:
@@ -1582,6 +1629,15 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                     raise ValueError(f"incomplete Integrated WCA Live baselines for {region_name}")
             baselines.update(regional)
         return baselines
+
+    def _integrated_classification_baselines(self):
+        official = self.integrated_live_official_baselines
+        # A saved RS delivery cannot stand in for a missing official threshold.
+        slots = {
+            key: value for key, value in self.integrated_live_slot_baselines.items()
+            if not key.startswith("NR:RS:") or key in official
+        }
+        return merge_baselines(official, slots)
 
     def _integrated_live_baselines_ready(self, now=None):
         loaded_at = self.integrated_live_baselines_loaded_at
@@ -1620,7 +1676,10 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 )
                 if (
                     not baselines
-                    or self.integrated_live_official_baselines.keys() - baselines.keys()
+                    or any(
+                        not key.startswith("NR:RS:")
+                        for key in self.integrated_live_official_baselines.keys() - baselines.keys()
+                    )
                 ):
                     raise ValueError("official WCA records omitted known baselines")
             except Exception as exc:
@@ -2095,10 +2154,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 for round_achievements in self.integrated_live_achievements.values()
                 for achievement in round_achievements
             ]
-            baselines = merge_baselines(
-                self.integrated_live_official_baselines,
-                self.integrated_live_slot_baselines,
-            )
+            baselines = self._integrated_classification_baselines()
             records = classify_achievements(
                 all_achievements,
                 baselines,
@@ -2229,10 +2285,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 ]
                 current_records = classify_achievements(
                     all_achievements,
-                    merge_baselines(
-                        self.integrated_live_official_baselines,
-                        self.integrated_live_slot_baselines,
-                    ),
+                    self._integrated_classification_baselines(),
                     self.integrated_live_tracked_countries,
                 )
             current_groups = {
@@ -2811,6 +2864,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                     print(f"[ERROR] records_channel not found for {target_key}: {channel} ({exc})")
                     continue
 
+            if not record_destination_ready(target, ch, dedupe_row):
+                continue
             if source == "wca_integrated" and not self._can_send_integrated_live_records(
                 integrated_baseline_epoch
             ):
@@ -3104,6 +3159,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 print(f"[ERROR] official records channel not found for {target_key}: {channel} ({exc})")
                 return
 
+        if not record_destination_ready(target, ch, dedupe_row):
+            return
         try:
             reserve_pending_records(
                 dedupe_row,

@@ -1,0 +1,156 @@
+import copy
+import sys
+import unittest
+from importlib import import_module
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from scripts.prepare_serbia import serbian_slots, setup_sql
+from src import record_slots
+from src.wca_official_records import SERBIA_REQUIRED_RECORDS
+
+
+CONFIG = {"guild_id": "3", "records_channel": "31", "userfinder_channel": "32"}
+
+
+def guild_modules(config):
+    settings = {
+        2: [42],
+        3: {"records_targets": [{"key": "si"}, {"key": "hr"}]},
+        7: {"userfinder_targets": [{"key": "si"}, {"key": "hr-obavijesti"}]},
+        8: {"primary_guild_id": "1", "croatian_guild_id": "2", "serbia": config},
+    }
+    db = Mock()
+    db.load_second_table_idd.side_effect = lambda key: {"data": settings[key]}
+    with patch.dict(sys.modules, {"src.db": db}):
+        for name in list(sys.modules):
+            if name in {"src", "src.guild_access", "src.functions"} or name.startswith("src.Cogs."):
+                sys.modules.pop(name)
+        return {
+            name: import_module(f"src.Cogs.{name}") for name in (
+                "00_basic.ping", "01_normal.01_results", "02_wca.01_change_id",
+                "02_wca.02_competition", "02_wca.03_nr", "02_wca.03_wr", "02_wca.03_er",
+                "02_wca.05_wcap", "02_wca.06_live_records", "02_wca.07_userFinder",
+            )
+        }
+
+
+def baseline_rows():
+    return [
+        {
+            "event_id": event, "type": kind, "value": 500, "country_id": "Serbia",
+            "person_id": "2026TEST01", "competition_id": "Test2026", "round_id": 1,
+        }
+        for event, kind in SERBIA_REQUIRED_RECORDS
+    ]
+
+
+class SerbianGuildTests(unittest.TestCase):
+    def test_registration_matches_croatia_but_keeps_primary_commands_private(self):
+        modules = guild_modules(CONFIG)
+        nr = modules["02_wca.03_nr"]
+        live = modules["02_wca.06_live_records"]
+        finder = modules["02_wca.07_userFinder"]
+        for command in (
+            modules["00_basic.ping"].PingCog.ping,
+            modules["02_wca.01_change_id"].changewcaidCog.changewcaid,
+            modules["02_wca.02_competition"].compCog.comp,
+            modules["02_wca.05_wcap"].wcapCog.wcap,
+            modules["02_wca.03_wr"].wrCog.wr, modules["02_wca.03_er"].erCog.er,
+            nr.nrCog.nr, finder.userfinderCog.userFinder,
+        ):
+            self.assertEqual(command.guild_ids, [1, 2, 3])
+        self.assertEqual(live.liveRecordsCog.recordsource.guild_ids, [1])
+        self.assertEqual(modules["01_normal.01_results"].resultsCog.results.guild_ids, [1])
+        self.assertEqual([nr.national_records_country(i) for i in [1, 2, 3]],
+                         ["Slovenia", "Croatia", "Serbia"])
+        self.assertEqual(finder._load_weekly_targets()[-1], {
+            "key": "rs", "guild_id": 3, "channel": 32, "country": "RS", "language": "en",
+        })
+        self.assertEqual(object.__new__(finder.userfinderCog)._resolve_manual_language(3), "en")
+        self.assertEqual(live.load_live_record_targets()[-1], {
+            "key": "rs", "guild_id": 3, "channel": 31, "countries": ["RS"],
+            "include_wr": False, "include_er": False,
+        })
+
+    def test_old_and_incomplete_configs_leave_both_servers_alone(self):
+        for config in (None, {"guild_id": 3}, {**CONFIG, "guild_id": "2"}):
+            with self.subTest(config=config), patch("builtins.print"):
+                modules = guild_modules(config)
+                self.assertEqual(modules["02_wca.03_nr"].nrCog.nr.guild_ids, [1, 2])
+                self.assertEqual(len(modules["02_wca.06_live_records"].load_live_record_targets()), 2)
+                self.assertEqual(len(modules["02_wca.07_userFinder"]._load_weekly_targets()), 2)
+
+    def test_seed_blocks_old_records_and_allows_only_new_serbian_nrs(self):
+        live = guild_modules(CONFIG)["02_wca.06_live_records"]
+        target = live.load_live_record_targets()[-1]
+        slots = record_slots.empty_record_slots()
+        data = {"record_storage_version": 2, "record_slots": slots}
+        channel = SimpleNamespace(guild=SimpleNamespace(id=3))
+        with patch("builtins.print"):
+            self.assertFalse(live.record_destination_ready(target, channel, {"data": data}))
+        rows = baseline_rows()
+        rows.append({**rows[0], "person_id": "2026TEST02"})
+        record_slots.merge_record_slots(slots, serbian_slots(rows))
+        self.assertEqual(len(slots), 175)
+        self.assertTrue(live.record_destination_ready(target, channel, {"data": data}))
+        channel.guild.id = 1
+        with patch("builtins.print"):
+            self.assertFalse(live.record_destination_ready(target, channel, {"data": data}))
+        with patch.object(live, "country_iso2_from_wca_id", return_value="RS"):
+            for row in rows:
+                record = live.official_record_row_to_record(row, "NR")
+                self.assertTrue(live.target_should_post_record(record, target))
+                self.assertTrue(record_slots.already_delivered(slots, "rs", record))
+        record["attemptResult"] -= 1
+        self.assertFalse(record_slots.already_delivered(slots, "rs", record))
+        for tag in ("WR", "ER", "CR"):
+            self.assertFalse(live.target_should_post_record({**record, "tag": tag}, target))
+        record_slots.record_delivery(slots, "rs", record, "cubing_china")
+        self.assertTrue(record_slots.already_delivered(slots, "rs", record))
+        self.assertFalse(record_slots.already_delivered(slots, "hr", record))
+
+    def test_setup_rejects_missing_records_and_quotes_external_names(self):
+        rows = baseline_rows()
+        with self.assertRaises(ValueError):
+            setup_sql(rows[:-1], 3, 31, 32)
+        rows[0]["person_name"] = "Example $setup$ $json$"
+        sql = setup_sql(rows, 3, 31, 32)
+        self.assertNotIn(rows[0]["person_name"], sql)
+        self.assertEqual(sql.count("$setup$"), 2)
+        self.assertNotIn("NR:HR:", sql)
+
+
+class SerbianDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_paired_live_delivery_survives_reload_without_official_repost(self):
+        live = guild_modules(CONFIG)["02_wca.06_live_records"]
+        target = live.load_live_record_targets()[-1]
+        slots = {**record_slots.empty_record_slots(), **serbian_slots(baseline_rows())}
+        stored = {"id": 4, "data": {
+            "record_storage_version": 2, "record_slots": slots,
+            "records_pending": {"hr": {"other": {"created_at": 1}}},
+        }}
+        channel = SimpleNamespace(guild=SimpleNamespace(id=3), send=AsyncMock(
+            return_value=SimpleNamespace(id=789),
+        ))
+        cog = object.__new__(live.liveRecordsCog)
+        cog.bot = Mock(get_channel=Mock(return_value=channel))
+        live.db.load_second_table_idd.side_effect = lambda _: copy.deepcopy(stored)
+        live.db.save_second_table_idd.side_effect = lambda row: stored.update(copy.deepcopy(row))
+        with patch.object(live, "country_iso2_from_wca_id", return_value="RS"):
+            pair = [
+                live.official_record_row_to_record({**row, "value": 480}, "NR")
+                for row in baseline_rows() if row["event_id"] == "333"
+            ]
+        row = copy.deepcopy(stored)
+        with patch("builtins.print"):
+            await cog._process_wca_live_records(
+                pair, [target], {}, live.ensure_pending_map(row, ["rs"]), row,
+            )
+        self.assertEqual(stored["data"]["records_pending"]["rs"], {})
+        self.assertIn("other", stored["data"]["records_pending"]["hr"])
+        for kind in ("single", "average"):
+            entry = stored["data"]["record_slots"][f"NR:RS:333:{kind}"][-1]
+            self.assertEqual(entry["deliveries"]["rs"]["message_id"], "789")
+        await cog._process_official_records(pair, target, "rs", "NR", {}, {}, copy.deepcopy(stored))
+        channel.send.assert_awaited_once()

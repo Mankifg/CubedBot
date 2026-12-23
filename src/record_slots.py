@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 
 
 RECORD_STORAGE_VERSION = 2
-TRACKED_COUNTRIES = {"SI", "HR"}
+DEFAULT_COUNTRIES = ("SI", "HR")
+TRACKED_COUNTRIES = (*DEFAULT_COUNTRIES, "RS")
 EUROPEAN_ISO2 = {
     "AD", "AL", "AM", "AT", "AZ", "BA", "BE", "BG", "BY", "CH", "CY",
     "CZ", "DE", "DK", "EE", "ES", "FI", "FR", "GB", "GE", "GR", "HR",
@@ -46,21 +47,20 @@ def slot_key(level, event_id, record_type, country_iso2=None):
     return f"{level}:{event_id}:{record_type}"
 
 
-def all_slot_keys():
+def all_slot_keys(countries=DEFAULT_COUNTRIES):
     keys = []
     for event_id in EVENT_IDS:
         for record_type in RECORD_TYPES_BY_EVENT[event_id]:
             keys.extend((
                 slot_key("WR", event_id, record_type),
                 slot_key("ER", event_id, record_type),
-                slot_key("NR", event_id, record_type, "SI"),
-                slot_key("NR", event_id, record_type, "HR"),
+                *(slot_key("NR", event_id, record_type, country) for country in countries),
             ))
     return keys
 
 
-def empty_record_slots():
-    return {key: [] for key in all_slot_keys()}
+def empty_record_slots(countries=DEFAULT_COUNTRIES):
+    return {key: [] for key in all_slot_keys(countries)}
 
 
 def is_slot_storage(data):
@@ -121,7 +121,7 @@ def record_primary_id(record):
     return record_aliases(record)[0]
 
 
-def slots_affected_by_record(record):
+def slots_affected_by_record(record, slots=None):
     _result, person, _round, competition_event, _competition = _record_parts(record)
     event_id = competition_event["event"]["id"]
     record_type = record["type"]
@@ -130,19 +130,20 @@ def slots_affected_by_record(record):
         tag = "ER"
     country_iso2 = str(person.get("country", {}).get("iso2") or "").upper()
 
+    national_key = slot_key("NR", event_id, record_type, country_iso2)
+    # A WR sent to Slovenia before onboarding must not create a partial RS history.
+    tracked = country_iso2 in DEFAULT_COUNTRIES or (
+        country_iso2 == "RS" and (slots is None or national_key in slots)
+    )
     keys = []
     if tag == "WR":
         keys.append(slot_key("WR", event_id, record_type))
         if country_iso2 in EUROPEAN_ISO2:
             keys.append(slot_key("ER", event_id, record_type))
-        if country_iso2 in TRACKED_COUNTRIES:
-            keys.append(slot_key("NR", event_id, record_type, country_iso2))
     elif tag == "ER":
         keys.append(slot_key("ER", event_id, record_type))
-        if country_iso2 in TRACKED_COUNTRIES:
-            keys.append(slot_key("NR", event_id, record_type, country_iso2))
-    elif tag == "NR" and country_iso2 in TRACKED_COUNTRIES:
-        keys.append(slot_key("NR", event_id, record_type, country_iso2))
+    if tag in LEVEL_RANK and tracked:
+        keys.append(national_key)
     return keys
 
 
@@ -321,7 +322,7 @@ def _merge_deliveries(existing, incoming):
 
 
 def record_delivery(slots, target_key, record, source, sent_at=None, message_id=None):
-    affected = slots_affected_by_record(record)
+    affected = slots_affected_by_record(record, slots)
     if not affected:
         return False
     incoming = _new_entry(record, source)
@@ -364,7 +365,7 @@ def seed_record(
     source="migration",
     current=False,
 ):
-    affected = slots_affected_by_record(record)
+    affected = slots_affected_by_record(record, slots)
     if not affected:
         return False
     incoming = _new_entry(record, source)
@@ -415,7 +416,9 @@ def seed_record(
 
 def merge_record_slots(target_slots, source_slots):
     """Merge append-only histories, preferring source values for known entries."""
-    for key in all_slot_keys():
+    for key in all_slot_keys(TRACKED_COUNTRIES):
+        if key not in source_slots:
+            continue
         target_entries = target_slots.setdefault(key, [])
         source_entries = source_slots.get(key, [])
         if not isinstance(source_entries, list):

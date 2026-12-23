@@ -11,13 +11,16 @@ from src import wca_countries
 RECORDS_PAGE_URL = "https://www.worldcubeassociation.org/results/records"
 RECORDS_JSON_URL = f"{RECORDS_PAGE_URL}.json"
 RECORDS_API_URL = "https://www.worldcubeassociation.org/api/v0/results/records"
-PAGE_REGIONS = {"World": "world", "Slovenia": "SI", "Croatia": "HR"}
-# The four monitored regions have all established records. FTO starts in 2027.
+PAGE_REGIONS = {"World": "world", "Slovenia": "SI", "Croatia": "HR", "Serbia": "RS"}
+# FTO starts in 2027. Serbia also has three as-yet unset blindfolded records.
 REQUIRED_RECORDS = {
     (event, kind)
     for event, kinds in RECORD_TYPES_BY_EVENT.items()
     if event != "fto"
     for kind in kinds
+}
+SERBIA_REQUIRED_RECORDS = REQUIRED_RECORDS - {
+    ("444bf", "average"), ("555bf", "single"), ("555bf", "average"),
 }
 _fallback_regions = set()
 REQUEST_HEADERS = {
@@ -42,7 +45,7 @@ def _record_scope(region):
     if region == "World":
         return PAGE_REGIONS[region], None, ("WR",)
 
-    if region in {"Slovenia", "Croatia"}:
+    if region in {"Slovenia", "Croatia", "Serbia"}:
         return PAGE_REGIONS[region], {region}, None
 
     if not wca_countries.load_countries():
@@ -138,7 +141,8 @@ def _validated_rows(rows, region, country_ids, tags):
         if values.setdefault(key, value) != value:
             raise ValueError(f"WCA returned conflicting record values for {region}")
 
-    if region in {"World", "_Europe", "Slovenia", "Croatia"} and not REQUIRED_RECORDS.issubset(values):
+    required = SERBIA_REQUIRED_RECORDS if region == "Serbia" else REQUIRED_RECORDS
+    if region in {*PAGE_REGIONS, "_Europe"} and not required.issubset(values):
         raise ValueError(f"WCA returned incomplete records for {region}")
     return rows
 

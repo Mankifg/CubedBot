@@ -175,19 +175,21 @@ class IntegratedLiveRecordsTests(unittest.TestCase):
                 make_achievement(290, "CN", 1),
                 make_achievement(320, "SI", 2),
                 make_achievement(380, "HR", 3),
+                make_achievement(410, "RS", 4),
             ],
             {
                 "WR:333:single": 300,
                 "ER:333:single": 350,
                 "NR:SI:333:single": 400,
                 "NR:HR:333:single": 410,
+                "NR:RS:333:single": 420,
             },
-            {"SI", "HR"},
+            {"SI", "HR", "RS"},
         )
 
         self.assertEqual(
             [(record["attemptResult"], record["tag"]) for record in records],
-            [(290, "WR"), (320, "CR"), (380, "NR")],
+            [(290, "WR"), (320, "CR"), (380, "NR"), (410, "NR")],
         )
 
     def test_faster_live_result_suppresses_slower_transient_candidate(self):
