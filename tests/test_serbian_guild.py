@@ -132,15 +132,15 @@ class SerbianGuildTests(unittest.TestCase):
         data = {"record_storage_version": 2, "record_slots": slots}
         channel = SimpleNamespace(guild=SimpleNamespace(id=3))
         with patch("builtins.print"):
-            self.assertFalse(live.record_destination_ready(target, channel, {"data": data}, "wca_live"))
+            self.assertFalse(live.record_destination_ready(target, channel, {"data": data}, "wca_live", "NR"))
         rows = baseline_rows()
         rows.append({**rows[0], "person_id": "2026TEST02"})
         record_slots.merge_record_slots(slots, serbian_slots(rows))
         self.assertEqual(len(slots), 175)
-        self.assertTrue(live.record_destination_ready(target, channel, {"data": data}, "wca_live"))
+        self.assertTrue(live.record_destination_ready(target, channel, {"data": data}, "wca_live", "NR"))
         channel.guild.id = 1
         with patch("builtins.print"):
-            self.assertFalse(live.record_destination_ready(target, channel, {"data": data}, "wca_live"))
+            self.assertFalse(live.record_destination_ready(target, channel, {"data": data}, "wca_live", "NR"))
         with patch.object(live, "country_iso2_from_wca_id", return_value="RS"):
             for row in rows:
                 record = live.official_record_row_to_record(row, "NR")
@@ -153,6 +153,25 @@ class SerbianGuildTests(unittest.TestCase):
         record_slots.record_delivery(slots, "rs", record, "cubing_china")
         self.assertTrue(record_slots.already_delivered(slots, "rs", record))
         self.assertFalse(record_slots.already_delivered(slots, "hr", record))
+
+    def test_optional_wr_channel_never_falls_back_to_nr_and_uses_serbian_switches(self):
+        for channel in ("33", None, "invalid", "0", str(2**64), "3", "31", "32"):
+            with self.subTest(channel=channel), patch("builtins.print"):
+                live = guild_modules({**CONFIG, "wr_channel": channel})["02_wca.06_live_records"]
+                data = live.db.load_second_table_idd(3)["data"]
+                data["record_sources"] = dict.fromkeys(live.RECORD_SOURCE_DEFAULTS, True)
+                switches = dict.fromkeys(live.RECORD_SOURCE_DEFAULTS, False)
+                data["records_targets"].append({"key": "rs", "record_sources": switches})
+                for source in switches:
+                    self.assertEqual([t["key"] for t in live.load_live_record_targets(source)], ["si", "hr"])
+                    switches[source] = True
+                    target = live.load_live_record_targets(source)[-1]
+                    self.assertEqual(target["key"], "rs")
+                    self.assertEqual(live.record_channel_for_tag(target, "NR"), 31)
+                    self.assertEqual(live.record_channel_for_tag(target, "WR"), 33 if channel == "33" else None)
+                    self.assertEqual(target["include_wr"], channel == "33")
+                    self.assertFalse(target["include_er"])
+                    switches[source] = False
 
     def test_setup_rejects_missing_records_and_quotes_external_names(self):
         rows = baseline_rows()
@@ -264,6 +283,107 @@ class GuildCommandTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SerbianDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    def wr_fixture(self):
+        live = guild_modules({**CONFIG, "wr_channel": "33"})["02_wca.06_live_records"]
+        switches = dict.fromkeys(live.RECORD_SOURCE_DEFAULTS, True)
+        settings = {"data": {
+            "record_sources": dict.fromkeys(switches, False),
+            "records_targets": [{"key": "rs", "record_sources": switches}],
+        }}
+        slots = {**record_slots.empty_record_slots(), **serbian_slots(baseline_rows())}
+        stored = {"id": 4, "data": {"record_storage_version": 2, "record_slots": slots}}
+        live.db.load_second_table_idd.side_effect = lambda key: copy.deepcopy(
+            settings if key == 3 else stored
+        )
+        live.db.save_second_table_idd.side_effect = lambda row: stored.update(copy.deepcopy(row))
+        cog = object.__new__(live.liveRecordsCog)
+        channels = {
+            i: SimpleNamespace(id=i, guild=SimpleNamespace(id=3),
+                               send=AsyncMock(return_value=SimpleNamespace(id=i * 10)))
+            for i in (31, 33)
+        }
+        cog.bot = Mock(get_channel=channels.get)
+        with patch.object(live, "country_iso2_from_wca_id", return_value="US"):
+            for event, kind in live.REQUIRED_RECORDS:
+                old = live.official_record_row_to_record({
+                    "event_id": event, "type": kind, "value": 450,
+                    "person_id": "2026TEST02", "competition_id": "Example2026",
+                    "country_id": "USA",
+                }, "WR")
+                record_slots.seed_record(slots, old, deliveries={
+                    key: {"announced_as": "WR", "message_id": None} for key in ("si", "rs")
+                })
+        with patch.object(live, "country_iso2_from_wca_id", return_value="RS"):
+            pair = [
+                live.official_record_row_to_record({**row, "value": 410}, "WR")
+                for row in baseline_rows() if row["event_id"] == "333"
+            ]
+        return live, cog, channels, stored, switches, pair, old
+
+    async def test_wr_channel_requires_history_correct_guild_and_active_source(self):
+        live, cog, channels, stored, switches, pair, old = self.wr_fixture()
+        target, = live.load_live_record_targets("wca_live")
+        with patch("builtins.print"):
+            await cog._process_official_records([old], target, "rs", "WR", {}, {}, copy.deepcopy(stored))
+            incomplete = copy.deepcopy(stored)
+            incomplete["data"]["record_slots"]["WR:333:single"] = []
+            await cog._process_wca_live_records(pair, [target], {}, {}, incomplete)
+            channels[33].guild.id = 1
+            await cog._process_wca_live_records(pair, [target], {}, {}, copy.deepcopy(stored))
+            channels[33].guild.id = 3
+            switches["wca_live"] = False
+            await cog._process_wca_live_records(pair, [target], {}, {}, copy.deepcopy(stored))
+        channels[33].send.assert_not_awaited()
+        channels[31].send.assert_not_awaited()
+        live.db.save_second_table_idd.assert_not_called()
+
+    async def test_wr_pair_shares_dedupe_with_nr_but_not_slovenia(self):
+        live, cog, channels, stored, _, pair, _ = self.wr_fixture()
+        target, = live.load_live_record_targets("cubing_china")
+        for record in pair:
+            record_slots.record_delivery(stored["data"]["record_slots"], "si", record, "wca_live")
+        row = copy.deepcopy(stored)
+        with patch("builtins.print"):
+            await cog._process_wca_live_records(
+                pair, [target], {}, live.ensure_pending_map(row, ["rs"]), row, source="cubing_china",
+            )
+        for record in pair:
+            entry = stored["data"]["record_slots"][f"WR:333:{record['type']}"][-1]
+            self.assertEqual(entry["deliveries"]["rs"]["message_id"], "330")
+            self.assertIn("si", entry["deliveries"])
+        for tag in ("WR", "NR"):
+            await cog._process_official_records(
+                [{**r, "tag": tag} for r in pair], target, "rs", tag, {}, {}, copy.deepcopy(stored)
+            )
+        channels[33].send.assert_awaited_once()
+        channels[31].send.assert_not_awaited()
+
+    async def test_official_wr_retries_only_in_wr_channel_even_if_nr_feed_fails(self):
+        live, cog, channels, stored, _, pair, _ = self.wr_fixture()
+        world = pair[0]
+        national = {**pair[1], "tag": "NR"}
+        channels[33].send.side_effect = [RuntimeError("no permissions"), SimpleNamespace(id=330)]
+        with (
+            patch("builtins.print"),
+            patch.object(live.wca_function, "load_countries", return_value=True),
+            patch.object(live, "country_name_from_iso2", return_value="Serbia"),
+            patch.object(live, "fetch_official_records", side_effect=[
+                [world], [{**world, "tag": "NR"}, national],
+                [world], ValueError("NR feed unavailable"),
+            ]),
+        ):
+            await cog._wca_official_records_check()
+            channels[33].send.assert_awaited_once()
+            channels[31].send.assert_awaited_once()
+            self.assertEqual(stored["data"]["records_pending"]["rs"], {})
+            slots = stored["data"]["record_slots"]
+            self.assertFalse(record_slots.already_delivered(slots, "rs", world))
+            self.assertTrue(record_slots.already_delivered(slots, "rs", national))
+            await cog._wca_official_records_check()
+        self.assertEqual(channels[33].send.await_count, 2)
+        channels[31].send.assert_awaited_once()
+        self.assertTrue(record_slots.already_delivered(stored["data"]["record_slots"], "rs", world))
+
     async def test_primary_all_off_preserves_serbian_workers_and_reports_only_si_hr(self):
         live = guild_modules(CONFIG)["02_wca.06_live_records"]
         data = live.db.load_second_table_idd(3)["data"]

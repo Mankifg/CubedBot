@@ -49,6 +49,7 @@ from src.record_slots import (
     utc_now_iso,
 )
 from src.wca_official_records import (
+    REQUIRED_RECORDS,
     SERBIA_REQUIRED_RECORDS,
     fetch_official_record_rows,
     records_page_url,
@@ -56,6 +57,9 @@ from src.wca_official_records import (
 
 SERBIA_REQUIRED_SLOTS = {
     slot_key("NR", event, kind, "RS") for event, kind in SERBIA_REQUIRED_RECORDS
+}
+WORLD_REQUIRED_SLOTS = {
+    slot_key("WR", event, kind) for event, kind in REQUIRED_RECORDS
 }
 
 MEAN_EVENT_IDS = {"444bf", "555bf", "333fm", "666", "777"}
@@ -346,14 +350,24 @@ def load_live_record_targets(source):
     if serbian_record_source_states(data).get(source):
         # Channel and country always come from the validated guild configuration.
         serbia = serbian_guild()
-        targets.append({
+        target = {
             "key": "rs", "guild_id": serbia.guild_id, "channel": serbia.records_channel,
-            "countries": ["RS"], "include_wr": False, "include_er": False,
-        })
+            "countries": ["RS"], "include_wr": serbia.wr_channel is not None, "include_er": False,
+        }
+        if serbia.wr_channel is not None:
+            target["wr_channel"] = serbia.wr_channel
+        targets.append(target)
     return targets
 
 
-def record_destination_ready(target, channel, dedupe_row, source):
+def record_channel_for_tag(target, tag):
+    # Both Serbian channels share the same delivery key and source switches.
+    if target.get("key") == "rs" and tag == "WR":
+        return target.get("wr_channel")
+    return target.get("channel")
+
+
+def record_destination_ready(target, channel, dedupe_row, source, tag):
     if target.get("key") != "rs":
         return True
     guild = getattr(channel, "guild", None)
@@ -362,7 +376,8 @@ def record_destination_ready(target, channel, dedupe_row, source):
         return False
     data = dedupe_row.get("data")
     slots = data["record_slots"] if is_slot_storage(data) else {}
-    for key in SERBIA_REQUIRED_SLOTS:
+    required = WORLD_REQUIRED_SLOTS if tag == "WR" else SERBIA_REQUIRED_SLOTS
+    for key in required:
         entries = slots.get(key)
         if not isinstance(entries, list) or not any(
             isinstance(entry, dict) and isinstance(entry.get("deliveries"), dict)
@@ -2901,7 +2916,8 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             send_records = ordered_record_group(send_records)
             q = build_record_group_embed(send_records, source=source)
 
-            channel = target.get("channel")
+            tag = _record_tag(send_records[0])
+            channel = record_channel_for_tag(target, tag)
             try:
                 channel = int(channel)
             except (TypeError, ValueError):
@@ -2916,7 +2932,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                     print(f"[ERROR] records_channel not found for {target_key}: {channel} ({exc})")
                     continue
 
-            if not record_destination_ready(target, ch, dedupe_row, source):
+            if not record_destination_ready(target, ch, dedupe_row, source, tag):
                 continue
             if source == "wca_integrated" and not self._can_send_integrated_live_records(
                 integrated_baseline_epoch
@@ -3142,13 +3158,29 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                         print(f"[ERROR] official {tag} check failed for {region_name}: {exc}")
                         records_cache[cache_key] = None
 
-            # A missing higher region can turn a WR into a duplicate lower-level post.
-            if any(records_cache[region] is None for region in regions):
+            # A missing higher region can turn a WR into a lower-level post.
+            world_keys = set()
+            if target_key == "rs" and target.get("include_wr"):
+                # The WR channel can run without the NR feed. Never reroute
+                # a WR to the national channel, even if Discord rejected it.
+                world = records_cache[("World", "WR")]
+                if world is None:
+                    continue
+                world_keys = {
+                    key for record in world for key in record_canonical_keys(record)
+                }
+            elif any(records_cache[region] is None for region in regions):
                 continue
 
             for region in regions:
                 _region_name, tag = region
-                for record_group in grouped_record_batches(records_cache[region]):
+                records = records_cache[region] or []
+                if tag == "NR" and world_keys:
+                    records = [
+                        record for record in records
+                        if world_keys.isdisjoint(record_canonical_keys(record, tag="WR"))
+                    ]
+                for record_group in grouped_record_batches(records):
                     try:
                         await self._process_official_records(
                             record_group,
@@ -3198,7 +3230,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         send_records = ordered_record_group(send_records)
         q = build_record_group_embed(send_records, source="wca_official")
 
-        channel = target.get("channel")
+        channel = record_channel_for_tag(target, tag)
         try:
             channel = int(channel)
         except (TypeError, ValueError):
@@ -3213,7 +3245,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 print(f"[ERROR] official records channel not found for {target_key}: {channel} ({exc})")
                 return
 
-        if not record_destination_ready(target, ch, dedupe_row, "wca_official"):
+        if not record_destination_ready(target, ch, dedupe_row, "wca_official", tag):
             return
         try:
             reserve_pending_records(

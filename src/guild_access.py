@@ -48,11 +48,12 @@ class SerbianGuild:
     guild_id: int
     records_channel: int
     userfinder_channel: int
+    wr_channel: int | None = None
 
 
 @cache
 def serbian_guild():
-    # Register commands and cache channels at startup. Automatic NRs also
+    # Register commands and cache channels at startup. Automatic records also
     # require the separate per-source switches in row 3.
     # Older builds ignore this entire block, even if configured before rollout.
     data = _load_guild_config()
@@ -72,7 +73,16 @@ def serbian_guild():
     except (KeyError, TypeError, ValueError):
         print("[WARN] Invalid Serbian guild configuration, skipping Serbia")
         return None
-    return SerbianGuild(*ids)
+    wr_channel = config.get("wr_channel")
+    if wr_channel is not None:
+        try:
+            wr_channel = int(str(wr_channel))
+            if not 0 < wr_channel < 2**64 or wr_channel in ids:
+                raise ValueError
+        except ValueError:
+            print("[WARN] Invalid Serbian WR channel, skipping Serbian WR delivery")
+            wr_channel = None
+    return SerbianGuild(*ids, wr_channel=wr_channel)
 
 
 @cache
