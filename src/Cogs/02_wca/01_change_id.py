@@ -5,7 +5,7 @@ import requests, json
 import src.db as db
 
 import src.wca_function as wca_function
-from src.guild_access import shared_guild_ids
+from src.guild_access import ensure_primary_guild, primary_guild_ids
 
 
 class changewcaidCog(commands.Cog, name="changewcaid command"):
@@ -16,10 +16,12 @@ class changewcaidCog(commands.Cog, name="changewcaid command"):
         name="changewcaid",
         usage="(wca id:str)",
         description="Link your Discord account to a WCA ID.",
-        guild_ids=shared_guild_ids(),
+        guild_ids=primary_guild_ids(),
     )
     @commands.cooldown(1, 2, commands.BucketType.member)
     async def changewcaid(self, ctx, user_input_wca_id = None):
+        if not await ensure_primary_guild(ctx, self.bot, guild_ids=self.changewcaid.guild_ids):
+            return
         userObj = ctx.author
 
         user_data = db.get_user_data(userObj.id)

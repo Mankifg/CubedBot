@@ -92,8 +92,10 @@ def national_records_country(guild_id):
     return "Slovenia"
 
 
-async def ensure_primary_guild(ctx, bot):
-    if is_primary_guild(getattr(ctx, "guild_id", None)):
+async def ensure_primary_guild(ctx, bot, *, guild_ids=None):
+    guild_id = getattr(ctx, "guild_id", None)
+    allowed = is_primary_guild(guild_id) if guild_ids is None else guild_id in guild_ids
+    if allowed:
         return True
 
     q = discord.Embed(

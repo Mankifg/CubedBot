@@ -5,6 +5,8 @@ from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import discord
+
 from scripts.prepare_serbia import serbian_slots, setup_sql
 from src import record_slots
 from src.wca_official_records import SERBIA_REQUIRED_RECORDS
@@ -54,6 +56,11 @@ class SerbianGuildTests(unittest.TestCase):
         for command in (
             modules["00_basic.ping"].PingCog.ping,
             modules["02_wca.01_change_id"].changewcaidCog.changewcaid,
+            live.liveRecordsCog.recordsource,
+            modules["01_normal.01_results"].resultsCog.results,
+        ):
+            self.assertEqual(command.guild_ids, [1])
+        for command in (
             modules["02_wca.02_competition"].compCog.comp,
             modules["02_wca.05_wcap"].wcapCog.wcap,
             modules["02_wca.03_wr"].wrCog.wr, modules["02_wca.03_er"].erCog.er,
@@ -61,8 +68,6 @@ class SerbianGuildTests(unittest.TestCase):
         ):
             self.assertEqual(command.guild_ids, [1, 2, 3])
         self.assertEqual(finder.userfinderCog.compfinder.name, "compfinder")
-        self.assertEqual(live.liveRecordsCog.recordsource.guild_ids, [1])
-        self.assertEqual(modules["01_normal.01_results"].resultsCog.results.guild_ids, [1])
         self.assertEqual([nr.national_records_country(i) for i in [1, 2, 3]],
                          ["Slovenia", "Croatia", "Serbia"])
         self.assertEqual(finder._load_weekly_targets()[-1], {
@@ -120,6 +125,60 @@ class SerbianGuildTests(unittest.TestCase):
         self.assertNotIn(rows[0]["person_name"], sql)
         self.assertEqual(sql.count("$setup$"), 2)
         self.assertNotIn("NR:HR:", sql)
+
+
+class GuildCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stale_ping_and_changewcaid_only_work_in_primary_guild(self):
+        modules = guild_modules(CONFIG)
+        ping = modules["00_basic.ping"]
+        change = modules["02_wca.01_change_id"]
+        bot = SimpleNamespace(latency=0.1)
+        with patch.object(ping, "_current_version", return_value="test"):
+            ping_cog = ping.PingCog(bot)
+        change_cog = change.changewcaidCog(bot)
+        change.db.reset_mock()
+        for guild_id in (2, 3):
+            for command, cog in ((ping_cog.ping, ping_cog), (change_cog.changewcaid, change_cog)):
+                ctx = SimpleNamespace(guild_id=guild_id, respond=AsyncMock())
+                await command.callback(cog, ctx)
+                self.assertTrue(ctx.respond.await_args.kwargs["ephemeral"])
+        change.db.get_user_data.assert_not_called()
+        change.db.save_user_data.assert_not_called()
+        change.db.load_second_table_idd.assert_not_called()
+
+        ctx = SimpleNamespace(guild_id=1, author=SimpleNamespace(id=42), respond=AsyncMock())
+        await ping_cog.ping.callback(ping_cog, ctx)
+        self.assertIn("Pong", ctx.respond.await_args.args[0])
+        change.db.get_user_data.return_value = {"wca_id": "2026TEST01"}
+        await change_cog.changewcaid.callback(change_cog, ctx)
+        self.assertIn("2026TEST01", ctx.respond.await_args.kwargs["embed"].description)
+
+    async def test_wcap_only_accepts_a_required_explicit_id_in_all_guilds(self):
+        modules = guild_modules(CONFIG)
+        profile = modules["02_wca.05_wcap"]
+        bot = discord.Bot(intents=discord.Intents.none())
+        self.addAsyncCleanup(bot.close)
+        profile.setup(bot)
+        command, = bot.pending_application_commands
+        self.assertEqual([(o.name, o.required) for o in command.options], [("user_wca_id", True)])
+        with patch.object(profile, "wca_function") as wca:
+            ctx = SimpleNamespace(guild_id=1, respond=AsyncMock())
+            await command.callback(command.cog, ctx, "  ")
+            ctx.respond.assert_awaited_once_with("Enter a WCA ID.", ephemeral=True)
+            wca.wca_id_exists.assert_not_called()
+
+            wca.wca_id_exists.return_value = True
+            wca.get_wca_data.return_value = {
+                "id": "2026TEST01", "country": "RS", "name": "Test", "numberOfCompetitions": 1,
+                "rank": {"singles": [], "averages": []},
+            }
+            for guild_id in (1, 2, 3):
+                ctx = SimpleNamespace(guild_id=guild_id, defer=AsyncMock(), respond=AsyncMock())
+                await command.callback(command.cog, ctx, " 2026teSt01 ")
+                wca.wca_id_exists.assert_called_with("2026TEST01")
+                wca.get_wca_data.assert_called_with("2026TEST01")
+                self.assertIn("2026TEST01", ctx.respond.await_args.kwargs["embed"].description)
+        modules["02_wca.01_change_id"].db.get_user_data.assert_not_called()
 
 
 class SerbianDeliveryTests(unittest.IsolatedAsyncioTestCase):

@@ -2,7 +2,6 @@ import discord
 from discord.ext import commands
 import requests, json
 
-import src.db as db
 from src.hardstorage import *
 import src.wca_function as wca_function
 import src.functions as functions
@@ -33,41 +32,25 @@ class wcapCog(commands.Cog, name="wcap command"):
 
     @discord.command(
         name="wcap",
-        usage="(member:mention) OR (wca id:str)",
-        description="Displays wca profile of user/wca id",
+        usage="(user_wca_id:str)",
+        description="Show a competitor's profile by WCA ID.",
         guild_ids=shared_guild_ids(),
     )
+    @discord.option(name="user_wca_id", description="Competitor's WCA ID.", required=True)
     @commands.cooldown(1, 2, commands.BucketType.member)
-    async def wcap(self, ctx, member: discord.Member = None, user_wca_id: str = None):
-        await ctx.defer()
-
-        if user_wca_id is None:
-            if member is None:
-                userObj = ctx.author
-            else:
-                userObj = member
-
-            user_data = db.get_user_data(userObj.id)
-            wca_id = user_data["wca_id"]
-
-        else:
-            wca_id = user_wca_id
-
+    async def wcap(self, ctx, user_wca_id: str):
+        wca_id = user_wca_id.strip().upper()
         if not wca_id:
-            q = discord.Embed(
-                title="No WCA ID linked",
-                description="Use `/changewcaid <WCA_ID>` first, or provide `user_wca_id` in this command.",
-                color=discord.Colour.orange(),
-            )
-            await ctx.respond(embed=q)
+            await ctx.respond("Enter a WCA ID.", ephemeral=True)
             return
 
+        await ctx.defer()
         wca_id_exists = wca_function.wca_id_exists(wca_id)
 
         if not wca_id_exists:
             q = discord.Embed(
                 title=f"Id: **{wca_id}** was not found",
-                description="If you think this is an error, please let us know.",
+                description="Check the WCA ID and try again.",
                 color=discord.Colour.red(),
             )
             await ctx.respond(embed=q)
