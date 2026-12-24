@@ -307,18 +307,27 @@ def canonical_text(value):
         if char.isascii() and char.isalnum()
     ) or "unknown"
 
-def serbian_record_source_states(data):
+def serbian_record_tags_by_source(data):
     # A settings-only rs entry also suppresses automatic routing on older builds.
     targets = data.get("records_targets") if isinstance(data, dict) else None
     if not isinstance(targets, list):
         return {}
     entries = [t for t in targets if isinstance(t, dict) and t.get("key") == "rs"]
-    if len(entries) != 1 or not serbian_guild():
+    if len(entries) != 1:
         return {}
-    settings = entries[0].get("record_sources")
-    if not isinstance(settings, dict):
+    serbia = serbian_guild()
+    if not serbia:
         return {}
-    return {key: settings.get(key) is True for key in RECORD_SOURCE_DEFAULTS}
+    # Keep the original NR switches off when staging WRs on older builds.
+    enabled = {}
+    for tag, field in (("NR", "record_sources"), ("WR", "wr_sources")):
+        settings = entries[0].get(field)
+        if not isinstance(settings, dict) or (tag == "WR" and serbia.wr_channel is None):
+            continue
+        for source in RECORD_SOURCE_DEFAULTS:
+            if settings.get(source) is True:
+                enabled.setdefault(source, set()).add(tag)
+    return enabled
 
 
 def load_live_record_targets(source):
@@ -347,21 +356,25 @@ def load_live_record_targets(source):
         target for target in targets
         if primary_enabled and isinstance(target, dict) and target.get("key") != "rs"
     ]
-    if serbian_record_source_states(data).get(source):
+    tags = serbian_record_tags_by_source(data).get(source)
+    if tags:
         # Channel and country always come from the validated guild configuration.
         serbia = serbian_guild()
         target = {
-            "key": "rs", "guild_id": serbia.guild_id, "channel": serbia.records_channel,
-            "countries": ["RS"], "include_wr": serbia.wr_channel is not None, "include_er": False,
+            "key": "rs", "guild_id": serbia.guild_id,
+            "countries": ["RS"] if "NR" in tags else [],
+            "include_wr": "WR" in tags, "include_er": False,
         }
-        if serbia.wr_channel is not None:
+        if "NR" in tags:
+            target["channel"] = serbia.records_channel
+        if "WR" in tags:
             target["wr_channel"] = serbia.wr_channel
         targets.append(target)
     return targets
 
 
 def record_channel_for_tag(target, tag):
-    # Both Serbian channels share the same delivery key and source switches.
+    # Both Serbian channels share one delivery key but have separate switches.
     if target.get("key") == "rs" and tag == "WR":
         return target.get("wr_channel")
     return target.get("channel")
@@ -389,7 +402,7 @@ def record_destination_ready(target, channel, dedupe_row, source, tag):
     # A SQL change can land during a long fetch. Recheck only for a new RS
     # delivery, before reserving it or sending anything to Discord.
     config = db.load_second_table_idd(3).get("data")
-    return serbian_record_source_states(config).get(source, False)
+    return tag in serbian_record_tags_by_source(config).get(source, ())
 
 def normalize_record_source_states(data):
     configured = data.get("record_sources") if isinstance(data, dict) else None
@@ -421,7 +434,7 @@ def save_record_source_state(source, enabled):
         states[source] = bool(enabled)
     data["record_sources"] = states
     db.save_second_table_idd(row)
-    return states, serbian_record_source_states(data)
+    return states, serbian_record_tags_by_source(data)
 
 def can_control_record_sources(member):
     if getattr(member, "id", None) in RECORD_SOURCE_CONTROL_USER_IDS:
@@ -1342,7 +1355,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self.bot = bot
         self.records_check_lock = asyncio.Lock()
         self.record_source_states = dict(RECORD_SOURCE_DEFAULTS)
-        self.serbian_source_states = {}
+        self.serbian_tags_by_source = {}
         self.cubing_china_session = None
         self.cubing_china_competitions = {}
         self.cubing_china_workers = {}
@@ -1517,7 +1530,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
     def _refresh_record_source_states(self):
         data = db.load_second_table_idd(3).get("data")
         self.record_source_states = normalize_record_source_states(data)
-        self.serbian_source_states = serbian_record_source_states(data)
+        self.serbian_tags_by_source = serbian_record_tags_by_source(data)
         return self.record_source_states
 
     def _record_source_enabled(self, source):
@@ -1532,7 +1545,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             return False
         return self.record_source_states.get(
             source, RECORD_SOURCE_DEFAULTS.get(source, False)
-        ) or getattr(self, "serbian_source_states", {}).get(source, False)
+        ) or source in getattr(self, "serbian_tags_by_source", {})
 
     def _record_source_status_text(self):
         lines = []
@@ -3062,7 +3075,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         apply_error = None
         try:
             async with self.records_check_lock:
-                self.record_source_states, self.serbian_source_states = save_record_source_state(
+                self.record_source_states, self.serbian_tags_by_source = save_record_source_state(
                     source, enabled
                 )
                 if (
