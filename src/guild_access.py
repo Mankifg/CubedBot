@@ -52,7 +52,8 @@ class SerbianGuild:
 
 @cache
 def serbian_guild():
-    # Register commands and enable both targets together at the next startup.
+    # Register commands and cache channels at startup. Automatic NRs also
+    # require the separate per-source switches in row 3.
     # Older builds ignore this entire block, even if configured before rollout.
     data = _load_guild_config()
     config = data.get("serbia")

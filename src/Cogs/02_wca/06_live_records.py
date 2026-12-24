@@ -69,11 +69,20 @@ CUBING_CHINA_GRACE_DAYS = 2
 CUBING_CHINA_TIMEZONE = ZoneInfo("Asia/Shanghai")
 WCA_LIVE_POLL_SECONDS = 300
 WCA_LIVE_CONFIRMATION_SECONDS = 180
-WR_SINGLE_HOLD_SECONDS = 2 * 60 * 60
-WR_SINGLE_RECHECK_SECONDS = 10 * 60
-WR_SINGLE_THRESHOLDS = {
-    "444": 10, "555": 10, "666": 10, "777": 10, "minx": 10,
-    "222": 18, "pyram": 18, "skewb": 18,
+LIVE_RECORD_HOLD_SECONDS = 2 * 60 * 60
+LIVE_RECORD_RECHECK_SECONDS = 10 * 60
+# Percent improvement, (single, average/mean) for WR/ER and NR respectively.
+LIVE_RECORD_THRESHOLDS = {
+    event: (international, national)
+    for events, international, national in (
+        (("444", "555", "666", "777", "minx"), (10, 7), (15, 12)),
+        (("333", "333oh", "333fm"), (12, 8), (20, 12)),
+        (("clock", "sq1", "fto"), (12, 10), (25, 20)),
+        (("222", "pyram", "skewb"), (18, 12), (25, 20)),
+        (("333bf",), (12, 10), (35, 35)),
+        (("444bf", "555bf"), (12, 20), (35, 35)),
+    )
+    for event in events
 }
 INTEGRATED_LIVE_DISCOVERY_SECONDS = 900
 INTEGRATED_LIVE_SNAPSHOT_SECONDS = 300
@@ -294,14 +303,31 @@ def canonical_text(value):
         if char.isascii() and char.isalnum()
     ) or "unknown"
 
-def load_live_record_targets():
+def serbian_record_source_states(data):
+    # A settings-only rs entry also suppresses automatic routing on older builds.
+    targets = data.get("records_targets") if isinstance(data, dict) else None
+    if not isinstance(targets, list):
+        return {}
+    entries = [t for t in targets if isinstance(t, dict) and t.get("key") == "rs"]
+    if len(entries) != 1 or not serbian_guild():
+        return {}
+    settings = entries[0].get("record_sources")
+    if not isinstance(settings, dict):
+        return {}
+    return {key: settings.get(key) is True for key in RECORD_SOURCE_DEFAULTS}
+
+
+def load_live_record_targets(source):
     row = db.load_second_table_idd(3)
     data = row.get("data")
     if not isinstance(data, dict):
         return []
 
+    primary_enabled = normalize_record_source_states(data)[source]
     # Backward-compatible fallback for the old single-target layout.
     if isinstance(data.get("records_channel"), str):
+        if not primary_enabled:
+            return []
         return [{
             "key": "si",
             "channel": data["records_channel"],
@@ -313,9 +339,13 @@ def load_live_record_targets():
     targets = data.get("records_targets")
     if not isinstance(targets, list):
         return []
-    targets = [target for target in targets if isinstance(target, dict)]
-    serbia = serbian_guild()
-    if serbia and not any(target.get("key") == "rs" for target in targets):
+    targets = [
+        target for target in targets
+        if primary_enabled and isinstance(target, dict) and target.get("key") != "rs"
+    ]
+    if serbian_record_source_states(data).get(source):
+        # Channel and country always come from the validated guild configuration.
+        serbia = serbian_guild()
         targets.append({
             "key": "rs", "guild_id": serbia.guild_id, "channel": serbia.records_channel,
             "countries": ["RS"], "include_wr": False, "include_er": False,
@@ -323,7 +353,7 @@ def load_live_record_targets():
     return targets
 
 
-def record_destination_ready(target, channel, dedupe_row):
+def record_destination_ready(target, channel, dedupe_row, source):
     if target.get("key") != "rs":
         return True
     guild = getattr(channel, "guild", None)
@@ -341,7 +371,10 @@ def record_destination_ready(target, channel, dedupe_row):
         ):
             print(f"[ERROR] Refusing Serbian record delivery without initial history for {key}")
             return False
-    return True
+    # A SQL change can land during a long fetch. Recheck only for a new RS
+    # delivery, before reserving it or sending anything to Discord.
+    config = db.load_second_table_idd(3).get("data")
+    return serbian_record_source_states(config).get(source, False)
 
 def normalize_record_source_states(data):
     configured = data.get("record_sources") if isinstance(data, dict) else None
@@ -353,10 +386,6 @@ def normalize_record_source_states(data):
         else default
         for source, default in RECORD_SOURCE_DEFAULTS.items()
     }
-
-def load_record_source_states():
-    row = db.load_second_table_idd(3)
-    return normalize_record_source_states(row.get("data"))
 
 def save_record_source_state(source, enabled):
     if source != "all" and source not in RECORD_SOURCE_DEFAULTS:
@@ -377,7 +406,7 @@ def save_record_source_state(source, enabled):
         states[source] = bool(enabled)
     data["record_sources"] = states
     db.save_second_table_idd(row)
-    return states
+    return states, serbian_record_source_states(data)
 
 def can_control_record_sources(member):
     if getattr(member, "id", None) in RECORD_SOURCE_CONTROL_USER_IDS:
@@ -708,24 +737,36 @@ def record_group_confirmation_fingerprint(records):
         return None
     return tuple(fingerprint)
 
-def _timed_wr_single(group):
-    for record in group:
-        if record["type"] != "single" or _record_tag(record) != "WR":
-            continue
-        event = record["result"]["round"]["competitionEvent"]["event"]["id"]
-        if event in RECORD_TYPES_BY_EVENT and event not in {"333fm", "333mbf"}:
-            return record
-    return None
+def _live_check_key(record):
+    return _record_card_key(record), _person_country_iso2(record), record["type"]
+
+
+def _large_improvement(event, kind, level, baseline, value):
+    national = level == "NR"
+    if event == "333mbf":
+        # WCA DDTTTTTMM stores 99 minus points, seconds, then missed cubes.
+        gain = baseline // 10_000_000 - value // 10_000_000
+        if gain:
+            return gain >= (10 if national else 8)
+        baseline = (baseline // 100) % 100_000
+        value = (value // 100) % 100_000
+        threshold = 30 if national else 20
+    else:
+        international_thresholds, national_thresholds = LIVE_RECORD_THRESHOLDS[event]
+        single, average = national_thresholds if national else international_thresholds
+        threshold = single if kind == "single" else average
+    return baseline > 0 and (baseline - value) * 100 >= baseline * threshold
 
 
 def reconcile_record_confirmations(records, previous, now, delay_seconds, *, fresh_round=None):
     """Keep only unchanged candidates and return groups old enough to post."""
     previous = previous if isinstance(previous, dict) else {}
-    # Preserve the outer deadline across edits to the same scorecard. The
+    # Each result keeps its deadline across edits and pairing changes. The
     # shorter confirmation window still belongs to the exact group of results.
     watched = {
-        state["wr_card"]: state
-        for state in previous.values() if isinstance(state, dict) and "wr_card" in state
+        key: check
+        for state in previous.values() if isinstance(state, dict)
+        for key, check in state.get("checks", {}).items()
     }
     current = {}
     confirmed = []
@@ -741,13 +782,10 @@ def reconcile_record_confirmations(records, previous, now, delay_seconds, *, fre
                 "first_seen_at": utc_now_iso(),
                 "check_at": now + delay_seconds,
             }
-            single = _timed_wr_single(record_group)
-            if single is not None:
-                card = _record_card_key(single)
-                prior = watched.get(card, {})
-                state["wr_card"] = card
-                state["wr_deadline"] = prior.get("wr_deadline", now + WR_SINGLE_HOLD_SECONDS)
-                state["wr_reference"] = prior.get("wr_reference")
+            state["checks"] = {
+                key: watched.get(key, {"deadline": now + LIVE_RECORD_HOLD_SECONDS})
+                for key in map(_live_check_key, record_group)
+            }
         current[fingerprint] = state
         if fresh_round is not None:
             state["round_key"] = record_group[0].get("_integrated_round_key")
@@ -766,28 +804,39 @@ def reconcile_record_confirmations(records, previous, now, delay_seconds, *, fre
     return confirmed, current
 
 def ready_live_groups(groups, confirmations, baselines, now):
-    """Keep a suspicious single and its paired average together until verified."""
+    """Drop stale tags and hold a pair together if either improvement is suspect."""
     ready = []
     for group in groups:
-        single = _timed_wr_single(group)
-        if single is not None:
-            event = single["result"]["round"]["competitionEvent"]["event"]["id"]
-            value = single["attemptResult"]
-            threshold = WR_SINGLE_THRESHOLDS.get(event, 12)
-            state = confirmations[record_group_confirmation_fingerprint(group)]
-            deadline = state["wr_deadline"]
-            # Losing a baseline mid-hold is not evidence that the score was corrected.
-            baseline = baselines.get(slot_key("WR", event, "single")) or state["wr_reference"]
+        state = confirmations[record_group_confirmation_fingerprint(group)]
+        valid = []
+        hold_until = 0
+        for record in group:
+            key = _live_check_key(record)
+            card, country, kind = key
+            level, event = card[:2]
+            value = record["attemptResult"]
             if (
-                now < deadline and baseline and type(value) is int and value > 0
-                and (baseline - value) * 100 >= baseline * threshold
+                level not in {"WR", "ER", "NR"} or kind not in RECORD_TYPES_BY_EVENT.get(event, ())
+                or type(value) is not int or value <= 0
             ):
-                state["wr_reference"] = baseline
-                # The other sources already refresh at least every five minutes.
-                if "round_key" in state:
-                    state["check_at"] = min(now + WR_SINGLE_RECHECK_SECONDS, deadline)
                 continue
-        ready.append(group)
+            check = state["checks"][key]
+            baseline = baselines.get(slot_key(level, event, kind, country)) or check.get("reference")
+            if baseline:
+                # Missing data on a later refresh cannot clear a known bad tag or hold.
+                check["reference"] = baseline
+                if value > baseline:
+                    continue
+                if now < check["deadline"] and _large_improvement(event, kind, level, baseline, value):
+                    hold_until = max(hold_until, check["deadline"])
+            valid.append(record)
+        if hold_until:
+            # The other sources already refresh at least every five minutes.
+            if "round_key" in state:
+                state["hold_until"] = hold_until
+                state["check_at"] = min(now + LIVE_RECORD_RECHECK_SECONDS, hold_until)
+        elif valid:
+            ready.append(valid)
     return ready
 
 
@@ -1278,6 +1327,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self.bot = bot
         self.records_check_lock = asyncio.Lock()
         self.record_source_states = dict(RECORD_SOURCE_DEFAULTS)
+        self.serbian_source_states = {}
         self.cubing_china_session = None
         self.cubing_china_competitions = {}
         self.cubing_china_workers = {}
@@ -1450,14 +1500,13 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self.integrated_live_confirmations.clear()
 
     def _refresh_record_source_states(self):
-        self.record_source_states = load_record_source_states()
+        data = db.load_second_table_idd(3).get("data")
+        self.record_source_states = normalize_record_source_states(data)
+        self.serbian_source_states = serbian_record_source_states(data)
         return self.record_source_states
 
     def _record_source_enabled(self, source):
-        enabled = bool(self.record_source_states.get(
-            source,
-            RECORD_SOURCE_DEFAULTS.get(source, True),
-        ))
+        # The two destinations share one worker, but never share permission to send.
         if source == "cubing_china" and not CUBING_CHINA_ENABLED:
             return False
         if source == "wca_integrated" and getattr(
@@ -1466,7 +1515,9 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             None,
         ):
             return False
-        return enabled
+        return self.record_source_states.get(
+            source, RECORD_SOURCE_DEFAULTS.get(source, False)
+        ) or getattr(self, "serbian_source_states", {}).get(source, False)
 
     def _record_source_status_text(self):
         lines = []
@@ -1475,7 +1526,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 source,
                 RECORD_SOURCE_DEFAULTS.get(source, True),
             ))
-            effective = self._record_source_enabled(source)
+            effective = configured and self._record_source_enabled(source)
             state = "On" if effective else "Off"
             if source == "cubing_china" and configured and not effective:
                 state += " (environment override)"
@@ -1723,7 +1774,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             await self._sync_integrated_live_workers([])
             return
 
-        targets = load_live_record_targets()
+        targets = load_live_record_targets("wca_integrated")
         if not targets:
             await self._sync_integrated_live_workers([])
             return
@@ -1883,7 +1934,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         self._discard_removed_round_confirmations()
 
     def _discard_removed_round_confirmations(self):
-        # A competition leaving discovery must not restart other WR timers.
+        # A competition leaving discovery must not restart other record timers.
         self.integrated_live_confirmations = {
             key: state for key, state in self.integrated_live_confirmations.items()
             if state.get("round_key") in self.integrated_live_achievements
@@ -2223,9 +2274,9 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                     due_rounds.add(state["round_key"])
                     # A failed fetch must neither confirm nor immediately spin.
                     # A successful same-round snapshot replaces this retry time.
-                    retry = now + WR_SINGLE_RECHECK_SECONDS
-                    if state.get("wr_deadline", 0) > now:
-                        retry = min(retry, state["wr_deadline"])
+                    retry = now + LIVE_RECORD_RECHECK_SECONDS
+                    if state.get("hold_until", 0) > now:
+                        retry = min(retry, state["hold_until"])
                     state["check_at"] = retry
             await asyncio.gather(
                 *(
@@ -2256,12 +2307,13 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         async with self.records_check_lock:
             if not self._can_send_integrated_live_records(baseline_epoch):
                 return
-            targets = load_live_record_targets()
-            if (
-                not targets
-                or integrated_live_target_countries(targets)
-                != self.integrated_live_tracked_countries
-            ):
+            # SQL can change routing between discovery and confirmation. A newly
+            # enabled country waits for its own baselines, without blocking others.
+            targets = [
+                target for target in load_live_record_targets("wca_integrated")
+                if integrated_live_target_countries([target]) <= self.integrated_live_tracked_countries
+            ]
+            if not targets:
                 return
             dedupe_row = load_live_record_dedupe_row()
             target_keys = [
@@ -2401,7 +2453,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         if not self._record_source_enabled("cubing_china"):
             await self._sync_cubing_china_workers([])
             return
-        if not load_live_record_targets():
+        if not load_live_record_targets("cubing_china"):
             await self._sync_cubing_china_workers([])
             return
 
@@ -2663,7 +2715,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             return
 
         async with self.records_check_lock:
-            targets = load_live_record_targets()
+            targets = load_live_record_targets("cubing_china")
             if not targets:
                 return
             dedupe_row = load_live_record_dedupe_row()
@@ -2711,7 +2763,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             traceback.print_exc()
 
     async def _wca_live_check(self):
-        targets = load_live_record_targets()
+        targets = load_live_record_targets("wca_live")
         if not targets:
             print("[WARN] no records targets configured")
             return
@@ -2864,7 +2916,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                     print(f"[ERROR] records_channel not found for {target_key}: {channel} ({exc})")
                     continue
 
-            if not record_destination_ready(target, ch, dedupe_row):
+            if not record_destination_ready(target, ch, dedupe_row, source):
                 continue
             if source == "wca_integrated" and not self._can_send_integrated_live_records(
                 integrated_baseline_epoch
@@ -2947,7 +2999,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
 
     @discord.command(
         name="recordsource",
-        description="Enable or disable a global automatic record source.",
+        description="Enable or disable an automatic record source for Slovenia and Croatia.",
         guild_ids=RECORD_SOURCE_GUILD_IDS,
     )
     @discord.option(
@@ -2994,7 +3046,9 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         apply_error = None
         try:
             async with self.records_check_lock:
-                self.record_source_states = save_record_source_state(source, enabled)
+                self.record_source_states, self.serbian_source_states = save_record_source_state(
+                    source, enabled
+                )
                 if (
                     "wca_live" in affected_sources
                     and not self._record_source_enabled("wca_live")
@@ -3013,7 +3067,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 if "wca_integrated" in affected_sources:
                     if enabled:
                         self._reset_integrated_live_pause()
-                    else:
+                    elif not self._record_source_enabled("wca_integrated"):
                         try:
                             await self._shutdown_integrated_live()
                         except Exception as exc:
@@ -3043,7 +3097,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
             f"by user {ctx.author.id}"
         )
 
-        response = self._record_source_status_text()
+        response = "**Slovenia & Croatia**\n" + self._record_source_status_text()
         if apply_error is not None:
             response += (
                 "\n\nThe setting was saved, but existing source workers "
@@ -3052,7 +3106,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
         await ctx.edit(content=response)
 
     async def _wca_official_records_check(self):
-        targets = load_live_record_targets()
+        targets = load_live_record_targets("wca_official")
         if not targets:
             print("[WARN] no official records targets configured")
             return
@@ -3159,7 +3213,7 @@ class liveRecordsCog(commands.Cog, name="live records monitor"):
                 print(f"[ERROR] official records channel not found for {target_key}: {channel} ({exc})")
                 return
 
-        if not record_destination_ready(target, ch, dedupe_row):
+        if not record_destination_ready(target, ch, dedupe_row, "wca_official"):
             return
         try:
             reserve_pending_records(

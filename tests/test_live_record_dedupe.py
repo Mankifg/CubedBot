@@ -5,6 +5,7 @@ import sys
 import types
 import unittest
 from datetime import date, datetime, timedelta, timezone
+from itertools import product
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -84,7 +85,7 @@ def make_single(event, value, person="2023GENG02"):
     return record
 
 
-class LiveWrHoldTests(unittest.TestCase):
+class LiveRecordHoldTests(unittest.TestCase):
     def check(self, records, now, baselines):
         groups, self.state = LIVE_RECORDS.reconcile_record_confirmations(
             records, self.state, now, 180,
@@ -94,36 +95,98 @@ class LiveWrHoldTests(unittest.TestCase):
     def setUp(self):
         self.state = {}
 
-    def test_exact_thresholds_and_one_centisecond_below(self):
-        for event, threshold in (
-            ("444", 10), ("555", 10), ("666", 10), ("777", 10), ("minx", 10),
-            ("333", 12), ("333bf", 12), ("444bf", 12), ("555bf", 12),
-            ("333oh", 12), ("clock", 12), ("sq1", 12), ("fto", 12),
-            ("222", 18), ("pyram", 18), ("skewb", 18),
-        ):
-            with self.subTest(event=event):
-                baseline = {f"WR:{event}:single": 1000}
-                cutoff = 1000 - 10 * threshold
-                held = make_single(event, cutoff)
-                normal = make_single(event, cutoff + 1, "2026TEST02")
-                self.assertEqual(self.check([held, normal], 0, baseline), [])
-                self.assertEqual(self.check([held, normal], 180, baseline), [[normal]])
+    def test_thresholds_for_world_europe_and_each_national_board(self):
+        cases = {
+            "444 555 666 777 minx": (10, 7, 15, 12),
+            "333 333oh 333fm": (12, 8, 20, 12),
+            "clock sq1 fto": (12, 10, 25, 20),
+            "222 pyram skewb": (18, 12, 25, 20),
+            "333bf": (12, 10, 35, 35),
+            "444bf 555bf": (12, 20, 35, 35),
+        }
+        boards = [
+            ("WR", "CN", "WR"), ("CR", "DE", "ER"), ("ER", "FR", "ER"),
+            ("NR", "SI", "NR:SI"), ("NR", "HR", "NR:HR"), ("NR", "RS", "NR:RS"),
+        ]
+        for events, thresholds in cases.items():
+            for event, board, kind in product(events.split(), boards, ("single", "average")):
+                tag, country, level = board
+                with self.subTest(event=event, tag=tag, country=country, kind=kind):
+                    self.state = {}
+                    index = (2 if tag == "NR" else 0) + (kind == "average")
+                    baseline = {f"{level}:{event}:{kind}": 1000}
+                    record = make_single(event, 1000 - 10 * thresholds[index])
+                    record.update(tag=tag, type=kind)
+                    record["result"]["person"]["country"]["iso2"] = country
+                    normal = copy.deepcopy(record)
+                    normal["attemptResult"] += 1
+                    normal["result"]["person"]["wcaId"] = "2026TEST02"
+                    self.assertEqual(self.check([record, normal], 0, baseline), [])
+                    self.assertEqual(self.check([record, normal], 180, baseline), [[normal]])
+                    self.assertEqual(self.check([record], 7200, baseline), [[record]])
 
-    def test_ordinary_confirmation_for_non_timed_non_wr_and_missing_baseline(self):
-        for event, tag, kind in (
-            ("333fm", "WR", "single"), ("333mbf", "WR", "single"),
-            ("333", "NR", "single"), ("333", "CR", "single"),
-            ("333", "WR", "average"), ("fto", "WR", "single"),
+    def test_multiblind_uses_points_then_time_for_equal_points(self):
+        def score(points, seconds, missed=2):
+            return (99 - points) * 10_000_000 + seconds * 100 + missed
+
+        for tag, points, seconds in (("WR", 8, 2400), ("CR", 8, 2400), ("NR", 10, 2100)):
+            level = {"WR": "WR", "CR": "ER", "NR": "NR:RS"}[tag]
+            baseline = {f"{level}:333mbf:single": score(20, 3000)}
+            for value, held in (
+                (score(20 + points, 3300), True), (score(19 + points, 1800), False),
+                (score(20, seconds), True), (score(20, seconds + 1), False),
+                (score(20, 3000, 1), False),
+            ):
+                with self.subTest(tag=tag, value=value):
+                    self.state = {}
+                    record = make_single("333mbf", value)
+                    record["tag"] = tag
+                    record["result"]["person"]["country"]["iso2"] = "RS"
+                    self.check([record], 0, baseline)
+                    self.assertEqual(self.check([record], 180, baseline), [] if held else [[record]])
+                    self.assertEqual(self.check([record], 7200, baseline), [[record]])
+
+    def test_stale_tags_never_post_but_ties_and_first_records_can(self):
+        for event, kind, tag, prior, bad in (
+            ("333", "single", "WR", 276, 1752),
+            ("clock", "average", "CR", 239, 513),
+            ("clock", "average", "ER", 239, 587),
         ):
-            with self.subTest(event=event, tag=tag, kind=kind):
-                baseline = {} if event == "fto" else {f"{tag}:{event}:{kind}": 1000}
-                record = make_single(event, 100)
+            with self.subTest(event=event, value=bad):
+                record = make_single(event, bad)
                 record.update(tag=tag, type=kind)
+                record["result"]["person"]["country"]["iso2"] = "RU"
+                level = "ER" if tag == "CR" else tag
+                baseline = {f"{level}:{event}:{kind}": prior}
                 self.check([record], 0, baseline)
-                self.assertEqual(self.check([record], 180, baseline), [[record]])
+                self.assertEqual(self.check([record], 180, baseline), [])
+                self.assertEqual(self.check([record], 7200, {}), [])
+                record["attemptResult"] = prior
+                self.check([record], 7210, baseline)
+                self.assertEqual(self.check([record], 7390, baseline), [[record]])
+        first = make_single("fto", 100)
+        self.check([first], 0, {})
+        self.assertEqual(self.check([first], 180, {}), [[first]])
+
+    def test_new_national_average_has_own_deadline_and_holds_its_paired_single(self):
+        baseline = {"NR:SI:333:single": 600, "NR:SI:333:average": 800}
+        single = make_single("333", 550)
+        single["tag"] = "NR"
+        single["result"]["person"]["country"]["iso2"] = "SI"
+        self.check([single], 0, baseline)
+        average = {**single, "type": "average", "attemptResult": 700}
+        pair = [average, single]
+        self.check(pair, 600, baseline)
+        self.assertEqual(self.check(pair, 7200, baseline), [])
+        self.assertEqual(self.check(pair, 7800, baseline), [pair])
+        average["attemptResult"] = 810
+        self.check(pair, 7810, baseline)
+        self.assertEqual(self.check(pair, 7990, baseline), [[single]])
 
     def test_known_bad_singles_cannot_post_before_two_hours_and_can_disappear(self):
-        for event, prior, bad in (("333bf", 1156, 237), ("777", 8747, 6976), ("444", 1518, 1313)):
+        for event, prior, bad in (
+            ("333bf", 1156, 237), ("777", 8747, 6976), ("444", 1518, 1313), ("333", 276, 232),
+        ):
             with self.subTest(event=event):
                 baseline = {f"WR:{event}:single": prior}
                 record = make_single(event, bad)
@@ -1030,7 +1093,7 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         LIVE_RECORDS.db.load_second_table_idd = Mock(return_value=row)
         LIVE_RECORDS.db.save_second_table_idd = Mock()
 
-        states = LIVE_RECORDS.save_record_source_state("cubing_china", False)
+        states, _ = LIVE_RECORDS.save_record_source_state("cubing_china", False)
 
         self.assertEqual(row["data"]["records_targets"], [{"key": "si"}])
         self.assertEqual(states, {
@@ -1052,7 +1115,7 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         LIVE_RECORDS.db.load_second_table_idd = Mock(return_value=row)
         LIVE_RECORDS.db.save_second_table_idd = Mock()
 
-        states = LIVE_RECORDS.save_record_source_state("all", True)
+        states, _ = LIVE_RECORDS.save_record_source_state("all", True)
 
         self.assertEqual(states, {
             "wca_live": True,
@@ -1351,6 +1414,30 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cog.integrated_live_slot_baselines, {"WR:444:single": 1313})
         cog._sync_integrated_live_workers.assert_awaited_once_with(competitions[1:])
 
+    async def test_serbian_sql_change_during_confirmation_does_not_block_slovenia(self):
+        cog = self.make_integrated_baseline_cog()
+        cog.records_check_lock = asyncio.Lock()
+        cog._process_wca_live_records = AsyncMock()
+        cog.integrated_live_baselines_loaded_at = 0
+        cog.integrated_live_official_baselines = {"NR:SI:333:average": 400}
+        record = make_record("2026TEST01", tag="NR")
+        record["result"]["person"]["country"]["iso2"] = "SI"
+        cog.integrated_live_achievements = {("Example2026", "333-r1"): [record]}
+        si = {"key": "si", "countries": ["SI"]}
+        rs = {"key": "rs", "countries": ["RS"]}
+        with (
+            patch.object(LIVE_RECORDS, "time", types.SimpleNamespace(monotonic=lambda: 180)),
+            patch.object(LIVE_RECORDS, "load_live_record_dedupe_row", return_value={"data": {}}),
+            patch.object(LIVE_RECORDS, "load_live_record_targets", side_effect=[[si], [si, rs]]) as load,
+        ):
+            for tracked in ({"SI", "RS"}, {"SI"}):
+                cog.integrated_live_tracked_countries = tracked
+                await cog._process_confirmed_integrated_live_records([[record]], 0)
+                load.assert_called_with("wca_integrated")
+                cog._process_wca_live_records.assert_awaited_once()
+                self.assertEqual(cog._process_wca_live_records.await_args.args[1], [si])
+                cog._process_wca_live_records.reset_mock()
+
     async def test_integrated_baseline_failure_invalidates_queued_delivery(self):
         cog = self.make_integrated_baseline_cog()
         cog.records_check_lock = asyncio.Lock()
@@ -1538,7 +1625,7 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
             events.append("save")
             states = dict(LIVE_RECORDS.RECORD_SOURCE_DEFAULTS)
             states[source] = enabled
-            return states
+            return states, {}
 
         with (
             patch.object(LIVE_RECORDS, "RECORD_SOURCE_GUILD_IDS", [123]),
@@ -1593,7 +1680,7 @@ class RecordSourceControlTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 LIVE_RECORDS,
                 "save_record_source_state",
-                return_value=states,
+                return_value=(states, {}),
             ),
         ):
             await LIVE_RECORDS.liveRecordsCog.recordsource.callback(
