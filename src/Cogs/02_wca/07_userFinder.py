@@ -245,7 +245,32 @@ class userfinderCog(commands.Cog, name="userfinder command"):
             chunks.append(current)
         return chunks or [empty_text]
 
-    def _result_embeds(self, meta, competition_count, elapsed, start_date, end_date):
+    def _serbian_embeds(self, meta, competition_count, start_date, end_date):
+        country = meta["country"].upper()
+        competitors = (
+            "Serbian competitors" if country == "RS"
+            else f"competitors from {wca_function.COUNTRIES_DICT.get(country, country)}"
+        )
+        period = f"<t:{int(start_date.timestamp())}:D> – <t:{int(end_date.timestamp())}:D>"
+        label = _localize_competitions_label("en", competition_count)
+        stats = f"Scanned: {competition_count} {label}."
+        if not meta["items"]:
+            body = f"{period}\n\n**No comps with {competitors}.**\n\n{stats}"
+            return [discord.Embed(title="Comp Finder", description=body)]
+
+        chunks = self._chunk_weekly_items(meta["items"], "")
+        chunks[0] = f"{period}\n\n**Comps with {competitors}:**\n{chunks[0]}"
+        chunks[-1] = f"{chunks[-1].rstrip()}\n\n{stats}"
+        return [
+            discord.Embed(title="Comp Finder" if i == 1 else f"Part {i}", description=chunk)
+            for i, chunk in enumerate(chunks, start=1)
+        ]
+
+    def _result_embeds(self, meta, competition_count, elapsed, start_date, end_date, *, guild_id=None):
+        serbia = serbian_guild()
+        if serbia and guild_id == serbia.guild_id:
+            return self._serbian_embeds(meta, competition_count, start_date, end_date)
+
         copy = _weekly_copy(meta["language"], meta["country"])
         chunks = self._chunk_weekly_items(meta["items"], copy["empty"])
         first = discord.Embed(title=copy["title"])
@@ -270,7 +295,9 @@ class userfinderCog(commands.Cog, name="userfinder command"):
             channel = await self.bot.fetch_channel(channel_id)
         if target.get("guild_id") and getattr(channel.guild, "id", None) != target["guild_id"]:
             raise ValueError("Userfinder channel belongs to another guild")
-        return channel, self._result_embeds(meta, count, elapsed, start_date, end_date)
+        return channel, self._result_embeds(
+            meta, count, elapsed, start_date, end_date, guild_id=target.get("guild_id"),
+        )
 
     @tasks.loop(time=datetime.time(hour=16, minute=0, tzinfo=datetime.timezone.utc))
     async def weekly_userfinder(self):
@@ -324,13 +351,13 @@ class userfinderCog(commands.Cog, name="userfinder command"):
         ]
 
     @discord.command(
-        name="userfinder",
+        name="compfinder",
         usage="(nationality) [start date: YYYY-MM-DD] [end date: YYYY-MM-DD]",
         description="Given nationality and time frame finds competitors who are competing",
         guild_ids=shared_guild_ids(),
     )
     @commands.cooldown(1, 2, commands.BucketType.member)
-    async def userFinder(
+    async def compfinder(
         self, ctx: discord.ApplicationContext,
         nationality: discord.Option(str, autocomplete=discord.utils.basic_autocomplete(get_regions)), # type: ignore
         #   test: discord.Option(Attachment), # type: ignore
@@ -341,7 +368,7 @@ class userfinderCog(commands.Cog, name="userfinder command"):
         try:
             await ctx.defer()
         except discord.HTTPException as exc:
-            print(f"[ERROR] /userfinder could not acknowledge interaction: {exc}")
+            print(f"[ERROR] /compfinder could not acknowledge interaction: {exc}")
             return
 
         try:
@@ -365,15 +392,17 @@ class userfinderCog(commands.Cog, name="userfinder command"):
 
             targets = [{"key": "manual", "country": nat, "language": language}]
             competitions, metadata, elapsed = await self._scan_weekly_targets(targets, start_date, finish)
-            embeds = self._result_embeds(metadata["manual"], len(competitions), elapsed, start_date, finish)
+            embeds = self._result_embeds(
+                metadata["manual"], len(competitions), elapsed, start_date, finish, guild_id=ctx.guild_id,
+            )
         except Exception as exc:
-            print(f"[ERROR] /userfinder failed: {exc}")
+            print(f"[ERROR] /compfinder failed: {exc}")
             try:
                 await ctx.delete()
             except discord.NotFound:
                 pass
             except discord.HTTPException as cleanup_exc:
-                print(f"[WARN] /userfinder could not clear deferred response: {cleanup_exc}")
+                print(f"[WARN] /compfinder could not clear deferred response: {cleanup_exc}")
             return
 
         try:
@@ -381,7 +410,7 @@ class userfinderCog(commands.Cog, name="userfinder command"):
             for embed in embeds[1:]:
                 await ctx.send(embed=embed)
         except discord.HTTPException as exc:
-            print(f"[ERROR] /userfinder delivery failed: {exc}")
+            print(f"[ERROR] /compfinder delivery failed: {exc}")
 
 
 

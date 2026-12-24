@@ -255,7 +255,7 @@ class UserfinderTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.module.wca_function, "load_countries", return_value=True),
             patch.object(self.module.wca_function, "COUNTRIES_DICT", {"SI": "Slovenia"}),
         ):
-            await self.module.userfinderCog.userFinder.callback(
+            await self.module.userfinderCog.compfinder.callback(
                 self.cog, self.ctx, "si - Slovenia", "2026-12-02", "7",
             )
 
@@ -307,6 +307,57 @@ class UserfinderTests(unittest.IsolatedAsyncioTestCase):
         fields = self.channel.send.await_args.kwargs["embed"].fields
         self.assertEqual(len(fields), 3)
         self.assertEqual(fields[1].value, "Ni rezultatov.")
+
+    async def test_serbian_weekly_finder_with_and_without_matches(self):
+        target = {"key": "rs", "guild_id": 3, "country": "RS", "language": "en", "channel": "33"}
+        self.channel.guild = types.SimpleNamespace(id=3)
+        start = datetime(2026, 12, 30, 16, tzinfo=timezone.utc)
+        end = datetime(2027, 1, 6, 16, tzinfo=timezone.utc)
+        first = self.module._build_userfinder_item("Novi Sad Open 2027", "NoviSadOpen2027", 4, "en")
+        second = self.module._build_userfinder_item("Zagreb Open 2027", "ZagrebOpen2027", 1, "en")
+        self.assertIn("• 4 competitors", first)
+        self.assertIn("• 1 competitor\n", second)
+        for items, expected in (
+            ([first, second], f"**Comps with Serbian competitors:**\n{first}{second.rstrip()}"),
+            ([], "**No comps with Serbian competitors.**"),
+        ):
+            meta = {"country": "rs", "language": "en", "items": items}
+            with self.subTest(items=items), patch.object(
+                self.module, "serbian_guild", return_value=types.SimpleNamespace(guild_id=3),
+            ):
+                _, embeds = await self.cog._prepare_weekly_delivery(target, meta, 42, 8, start, end)
+                self.assertEqual(len(embeds), 1)
+                self.assertEqual(embeds[0].title, "Comp Finder")
+                self.assertFalse(embeds[0].fields)
+                self.assertEqual(embeds[0].description, (
+                    f"<t:1798646400:D> – <t:1799251200:D>\n\n{expected}\n\nScanned: 42 competitions."
+                ))
+
+    async def test_serbian_manual_finder_respects_selected_country(self):
+        self.ctx.guild_id = 3
+        self.cog._scan_weekly_targets = AsyncMock(return_value=(
+            [{}], {"manual": {"country": "si", "language": "en", "items": []}}, 8,
+        ))
+        with patch.object(self.module, "serbian_guild", return_value=types.SimpleNamespace(guild_id=3)):
+            await self.run_manual()
+        embed = self.ctx.respond.await_args.kwargs["embed"]
+        self.assertEqual(embed.title, "Comp Finder")
+        self.assertTrue(embed.description.endswith(
+            "**No comps with competitors from Slovenia.**\n\nScanned: 1 competition."
+        ))
+
+    def test_serbia_search_in_other_guilds_keeps_original_fields(self):
+        start = datetime(2026, 12, 30, tzinfo=timezone.utc)
+        for guild, lang, title, labels in (
+            (1, "sl", "Iskalec tekmovanj", ("Obdobje", "Statistika")),
+            (2, "en", "Competition Finder", ("Period", "Statistics")),
+        ):
+            meta = {"country": "rs", "language": lang, "items": []}
+            with patch.object(self.module, "serbian_guild", return_value=types.SimpleNamespace(guild_id=3)):
+                embed, = self.cog._result_embeds(meta, 42, 8, start, start, guild_id=guild)
+            self.assertEqual(embed.title, title)
+            self.assertEqual((embed.fields[0].name, embed.fields[2].name), labels)
+            self.assertIn("8 sec", embed.fields[2].value)
 
     async def test_wrong_serbian_channel_cannot_break_other_weekly_deliveries(self):
         rs = {"key": "rs", "guild_id": 3, "country": "RS", "language": "en", "channel": "33"}

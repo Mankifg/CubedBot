@@ -57,9 +57,10 @@ class SerbianGuildTests(unittest.TestCase):
             modules["02_wca.02_competition"].compCog.comp,
             modules["02_wca.05_wcap"].wcapCog.wcap,
             modules["02_wca.03_wr"].wrCog.wr, modules["02_wca.03_er"].erCog.er,
-            nr.nrCog.nr, finder.userfinderCog.userFinder,
+            nr.nrCog.nr, finder.userfinderCog.compfinder,
         ):
             self.assertEqual(command.guild_ids, [1, 2, 3])
+        self.assertEqual(finder.userfinderCog.compfinder.name, "compfinder")
         self.assertEqual(live.liveRecordsCog.recordsource.guild_ids, [1])
         self.assertEqual(modules["01_normal.01_results"].resultsCog.results.guild_ids, [1])
         self.assertEqual([nr.national_records_country(i) for i in [1, 2, 3]],
