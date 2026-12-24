@@ -255,7 +255,7 @@ class UserfinderTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.module.wca_function, "load_countries", return_value=True),
             patch.object(self.module.wca_function, "COUNTRIES_DICT", {"SI": "Slovenia"}),
         ):
-            await self.module.userfinderCog.compfinder.callback(
+            await self.module.userfinderCog.compscanner.callback(
                 self.cog, self.ctx, "si - Slovenia", "2026-12-02", "7",
             )
 
@@ -327,7 +327,7 @@ class UserfinderTests(unittest.IsolatedAsyncioTestCase):
             ):
                 _, embeds = await self.cog._prepare_weekly_delivery(target, meta, 42, 8, start, end)
                 self.assertEqual(len(embeds), 1)
-                self.assertEqual(embeds[0].title, "Comp Finder")
+                self.assertEqual(embeds[0].title, "Comp Scanner")
                 self.assertFalse(embeds[0].fields)
                 self.assertEqual(embeds[0].description, (
                     f"<t:1798646400:D> – <t:1799251200:D>\n\n{expected}\n\nScanned: 42 competitions."
@@ -341,7 +341,7 @@ class UserfinderTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.module, "serbian_guild", return_value=types.SimpleNamespace(guild_id=3)):
             await self.run_manual()
         embed = self.ctx.respond.await_args.kwargs["embed"]
-        self.assertEqual(embed.title, "Comp Finder")
+        self.assertEqual(embed.title, "Comp Scanner")
         self.assertTrue(embed.description.endswith(
             "**No comps with competitors from Slovenia.**\n\nScanned: 1 competition."
         ))
@@ -350,7 +350,7 @@ class UserfinderTests(unittest.IsolatedAsyncioTestCase):
         start = datetime(2026, 12, 30, tzinfo=timezone.utc)
         for guild, lang, title, labels in (
             (1, "sl", "Iskalec tekmovanj", ("Obdobje", "Statistika")),
-            (2, "en", "Competition Finder", ("Period", "Statistics")),
+            (2, "en", "Competition Scanner", ("Period", "Statistics")),
         ):
             meta = {"country": "rs", "language": lang, "items": []}
             with patch.object(self.module, "serbian_guild", return_value=types.SimpleNamespace(guild_id=3)):

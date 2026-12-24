@@ -47,7 +47,8 @@ Komande za podatke iz WCA spletne strani
 
 * [Spremeni wca id](#changewcaid)
 * [Tekmovanje](#comp)
-* [WCA Profil](#wcap)
+* [WCA profil](#wcaprofile)
+* [Iskalec tekmovanj](#compscanner)
 
 ### changewcaid
 Spremeni wca id povezan z discord računom / change wca id connected with discord account
@@ -66,27 +67,24 @@ Uporaba: /comp (id)
 |:--:| 
 | *Primer za SlovenianNationals2024* |
 
-### wcap
-Informacije glede wca profila / Info about wca profile
+### wcaprofile
+Prikaže profil tekmovalca in osebne rekorde / Shows a competitor's WCA profile and personal records.
 
-Uporaba: /wcap [id] [@]
-* id: wca id, privzeto: tvoj [če si ga povezal](#changewcaid)
-* @: omemba uporabnika, uporabi njegov id če ga je povezal
-
-Bot sprejeme wca id ali omemba s prednostjo na idju
+`/wcaprofile user_wca_id:2012PARK03`
+WCA ID je obvezen. Velike in male črke so enakovredne.
 
 | ![solves](/assets/images/guide/wcap_max_park.png) | 
 |:--:| 
 | *Primer za Max Parka ([2012PARK03](https://www.worldcubeassociation.org/persons/2012PARK03))* |
 
-### Iskalec prijavljenih tekmovalcev
+### compscanner
 Poišče prijavljene tekmovalce glede na regijo / Finds registered competitors by region
 
-Uporaba: /userfinder (regija) [začetek] [konec]
-* regija: npr. Slovenia
-* začetek: zaćetni datum format YYYY-MM-DD, privzeto: dananšnji dan
-* konec: kočni datum format YYYY-MM-DD, privzeto: začetek + 7d
-* BONUS: konec je lahko tudi število dni of začetka
+`/compscanner nationality:si - Slovenia`
+
+* `nationality` določa regijo tekmovalcev.
+* `user_start_date` je začetni datum v obliki `YYYY-MM-DD`. Privzeto je to danes.
+* `end_date` je končni datum v isti obliki ali število dni od začetka. Privzeto je 7 dni.
 
 | ![solves](/assets/images/guide/userfinder.png) | 
 |:--:| 

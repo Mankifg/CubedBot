@@ -26,19 +26,19 @@ def custom_sort_key(key):
 
 
 
-class wcapCog(commands.Cog, name="wcap command"):
+class wcaprofileCog(commands.Cog, name="wcaprofile command"):
     def __init__(self, bot: commands.bot):
         self.bot = bot
 
     @discord.command(
-        name="wcap",
+        name="wcaprofile",
         usage="(user_wca_id:str)",
         description="Show a competitor's profile by WCA ID.",
         guild_ids=shared_guild_ids(),
     )
     @discord.option(name="user_wca_id", description="Competitor's WCA ID.", required=True)
     @commands.cooldown(1, 2, commands.BucketType.member)
-    async def wcap(self, ctx, user_wca_id: str):
+    async def wcaprofile(self, ctx, user_wca_id: str):
         wca_id = user_wca_id.strip().upper()
         if not wca_id:
             await ctx.respond("Enter a WCA ID.", ephemeral=True)
@@ -150,4 +150,4 @@ class wcapCog(commands.Cog, name="wcap command"):
 
 
 def setup(bot: commands.Bot):
-    bot.add_cog(wcapCog(bot))
+    bot.add_cog(wcaprofileCog(bot))

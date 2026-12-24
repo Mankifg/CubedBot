@@ -32,7 +32,7 @@ def guild_modules(config):
             name: import_module(f"src.Cogs.{name}") for name in (
                 "00_basic.ping", "01_normal.01_results", "02_wca.01_change_id",
                 "02_wca.02_competition", "02_wca.03_nr", "02_wca.03_wr", "02_wca.03_er",
-                "02_wca.05_wcap", "02_wca.06_live_records", "02_wca.07_userFinder",
+                "02_wca.05_wcaprofile", "02_wca.06_live_records", "02_wca.07_userFinder",
             )
         }
 
@@ -62,12 +62,12 @@ class SerbianGuildTests(unittest.TestCase):
             self.assertEqual(command.guild_ids, [1])
         for command in (
             modules["02_wca.02_competition"].compCog.comp,
-            modules["02_wca.05_wcap"].wcapCog.wcap,
+            modules["02_wca.05_wcaprofile"].wcaprofileCog.wcaprofile,
             modules["02_wca.03_wr"].wrCog.wr, modules["02_wca.03_er"].erCog.er,
-            nr.nrCog.nr, finder.userfinderCog.compfinder,
+            nr.nrCog.nr, finder.userfinderCog.compscanner,
         ):
             self.assertEqual(command.guild_ids, [1, 2, 3])
-        self.assertEqual(finder.userfinderCog.compfinder.name, "compfinder")
+        self.assertEqual(finder.userfinderCog.compscanner.name, "compscanner")
         self.assertEqual([nr.national_records_country(i) for i in [1, 2, 3]],
                          ["Slovenia", "Croatia", "Serbia"])
         self.assertEqual(finder._load_weekly_targets()[-1], {
@@ -153,13 +153,14 @@ class GuildCommandTests(unittest.IsolatedAsyncioTestCase):
         await change_cog.changewcaid.callback(change_cog, ctx)
         self.assertIn("2026TEST01", ctx.respond.await_args.kwargs["embed"].description)
 
-    async def test_wcap_only_accepts_a_required_explicit_id_in_all_guilds(self):
+    async def test_wcaprofile_only_accepts_a_required_explicit_id_in_all_guilds(self):
         modules = guild_modules(CONFIG)
-        profile = modules["02_wca.05_wcap"]
+        profile = modules["02_wca.05_wcaprofile"]
         bot = discord.Bot(intents=discord.Intents.none())
         self.addAsyncCleanup(bot.close)
         profile.setup(bot)
         command, = bot.pending_application_commands
+        self.assertEqual(command.name, "wcaprofile")
         self.assertEqual([(o.name, o.required) for o in command.options], [("user_wca_id", True)])
         with patch.object(profile, "wca_function") as wca:
             ctx = SimpleNamespace(guild_id=1, respond=AsyncMock())

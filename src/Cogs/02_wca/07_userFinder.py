@@ -96,7 +96,7 @@ def _weekly_copy(language, country_code):
             "part": lambda idx: f"{idx}. del",
         }
     return {
-        "title": "Competition Finder",
+        "title": "Competition Scanner",
         "period": "Period",
         "competitions": f"Competitions with registered competitors from: {country_code.upper()} - {country_name}",
         "stats": "Statistics",
@@ -138,7 +138,7 @@ def _build_userfinder_item(competition_name, competition_id, matching_competitor
     return f"* [{competition_name}]({COMP_URL.format(competition_id)})\n  • {_number_text(language, matching_competitors)} {plural}\n"
 
 
-class userfinderCog(commands.Cog, name="userfinder command"):
+class userfinderCog(commands.Cog, name="compscanner command"):
     def __init__(self, bot: commands.bot):
         self.bot = bot
         self._last_weekly_run = None
@@ -256,13 +256,13 @@ class userfinderCog(commands.Cog, name="userfinder command"):
         stats = f"Scanned: {competition_count} {label}."
         if not meta["items"]:
             body = f"{period}\n\n**No comps with {competitors}.**\n\n{stats}"
-            return [discord.Embed(title="Comp Finder", description=body)]
+            return [discord.Embed(title="Comp Scanner", description=body)]
 
         chunks = self._chunk_weekly_items(meta["items"], "")
         chunks[0] = f"{period}\n\n**Comps with {competitors}:**\n{chunks[0]}"
         chunks[-1] = f"{chunks[-1].rstrip()}\n\n{stats}"
         return [
-            discord.Embed(title="Comp Finder" if i == 1 else f"Part {i}", description=chunk)
+            discord.Embed(title="Comp Scanner" if i == 1 else f"Part {i}", description=chunk)
             for i, chunk in enumerate(chunks, start=1)
         ]
 
@@ -351,13 +351,13 @@ class userfinderCog(commands.Cog, name="userfinder command"):
         ]
 
     @discord.command(
-        name="compfinder",
+        name="compscanner",
         usage="(nationality) [start date: YYYY-MM-DD] [end date: YYYY-MM-DD]",
         description="Given nationality and time frame finds competitors who are competing",
         guild_ids=shared_guild_ids(),
     )
     @commands.cooldown(1, 2, commands.BucketType.member)
-    async def compfinder(
+    async def compscanner(
         self, ctx: discord.ApplicationContext,
         nationality: discord.Option(str, autocomplete=discord.utils.basic_autocomplete(get_regions)), # type: ignore
         #   test: discord.Option(Attachment), # type: ignore
@@ -368,7 +368,7 @@ class userfinderCog(commands.Cog, name="userfinder command"):
         try:
             await ctx.defer()
         except discord.HTTPException as exc:
-            print(f"[ERROR] /compfinder could not acknowledge interaction: {exc}")
+            print(f"[ERROR] /compscanner could not acknowledge interaction: {exc}")
             return
 
         try:
@@ -396,13 +396,13 @@ class userfinderCog(commands.Cog, name="userfinder command"):
                 metadata["manual"], len(competitions), elapsed, start_date, finish, guild_id=ctx.guild_id,
             )
         except Exception as exc:
-            print(f"[ERROR] /compfinder failed: {exc}")
+            print(f"[ERROR] /compscanner failed: {exc}")
             try:
                 await ctx.delete()
             except discord.NotFound:
                 pass
             except discord.HTTPException as cleanup_exc:
-                print(f"[WARN] /compfinder could not clear deferred response: {cleanup_exc}")
+                print(f"[WARN] /compscanner could not clear deferred response: {cleanup_exc}")
             return
 
         try:
@@ -410,7 +410,7 @@ class userfinderCog(commands.Cog, name="userfinder command"):
             for embed in embeds[1:]:
                 await ctx.send(embed=embed)
         except discord.HTTPException as exc:
-            print(f"[ERROR] /compfinder delivery failed: {exc}")
+            print(f"[ERROR] /compscanner delivery failed: {exc}")
 
 
 
