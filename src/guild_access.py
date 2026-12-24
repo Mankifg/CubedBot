@@ -74,13 +74,27 @@ def serbian_guild():
     return SerbianGuild(*ids)
 
 
-def shared_guild_ids():
-    guild_ids = []
+@cache
+def _shared_guild_languages():
+    # Resolve at command registration, independently of the weekly delivery channels.
+    languages = {}
     serbia = serbian_guild()
-    for guild_id in (primary_guild_id(), croatian_guild_id(), serbia.guild_id if serbia else None):
-        if guild_id is not None and guild_id not in guild_ids:
-            guild_ids.append(guild_id)
-    return guild_ids
+    for guild_id, language in (
+        (primary_guild_id(), "sl"),
+        (croatian_guild_id(), "en"),
+        (serbia.guild_id if serbia else None, "en"),
+    ):
+        if guild_id is not None:
+            languages.setdefault(guild_id, language)
+    return languages
+
+
+def shared_guild_ids():
+    return list(_shared_guild_languages())
+
+
+def guild_language(guild_id):
+    return _shared_guild_languages().get(guild_id, "sl")
 
 
 def national_records_country(guild_id):

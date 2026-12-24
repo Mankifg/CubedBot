@@ -6,13 +6,32 @@ from discord.ext import commands
 import src.db as db
 import src.hardstorage as hardstorage
 import src.wca_function as wca_function
-from src.guild_access import shared_guild_ids
+from src.guild_access import guild_language, shared_guild_ids
 
 from datetime import datetime as dt, timedelta, timezone
 
 REMINDER_REACTION = "🔔"
 REMINDER_MINUTES_BEFORE = 60
 WCA_COMPETITION_URL = "https://www.worldcubeassociation.org/competitions/{}"
+
+COMP_LABELS = {
+    "sl": {
+        "date": "Datum",
+        "events": "Discipline",
+        "organizers": ("Organizator", "Organizatorja", "Organizatorji"),
+        "delegates": ("WCA delegat", "WCA delegata", "WCA delegati"),
+        "venue": "Prizorišče",
+        "website": "Spletna stran",
+    },
+    "en": {
+        "date": "Date",
+        "events": "Events",
+        "organizers": ("Organizer", "Organizers", "Organizers"),
+        "delegates": ("WCA Delegate", "WCA Delegates", "WCA Delegates"),
+        "venue": "Venue",
+        "website": "Website",
+    },
+}
 
 
 def _parse_wca_datetime(value):
@@ -126,6 +145,7 @@ class compCog(commands.Cog, name="comp command"):
             await ctx.respond(embed=q)
             return
 
+        labels = COMP_LABELS[guild_language(ctx.guild_id)]
         is_special_fmc = wca_function.is_special_fmc_comp(data["name"])
         await asyncio.to_thread(wca_function.load_countries)
         country_name = wca_function.COUNTRIES_DICT.get(data["country"], data["country"])
@@ -144,36 +164,30 @@ class compCog(commands.Cog, name="comp command"):
             data["date"]["numberOfDays"],
         )
             
-        q.add_field(name="Datum", value=date, inline=False)
+        q.add_field(name=labels["date"], value=date, inline=False)
         
         #*********
         events = []
         for event_id in data["events"]:
             events.append(hardstorage.SHORT_DICTIONARY.get(event_id, str(event_id)))
         
-        q.add_field(name="Discipline", value=", ".join(events), inline=False)
+        q.add_field(name=labels["events"], value=", ".join(events), inline=False)
 
         if not is_special_fmc:
             organizer_label, organizer_value = _people_field(
-                "Organizator",
-                "Organizatorja",
-                "Organizatorji",
-                data["organisers"],
+                *labels["organizers"], data["organisers"],
             )
             q.add_field(name=organizer_label, value=organizer_value, inline=True)
 
             delegate_label, delegate_value = _people_field(
-                "WCA delegat",
-                "WCA delegata",
-                "WCA delegati",
-                data["wcaDelegates"],
+                *labels["delegates"], data["wcaDelegates"],
             )
             q.add_field(name=delegate_label, value=delegate_value, inline=True)
             
-            q.add_field(name="Prizorišče", value=f"{data['venue']['name']}\n{data['venue']['address']}", inline=False,)
+            q.add_field(name=labels["venue"], value=f"{data['venue']['name']}\n{data['venue']['address']}", inline=False,)
 
         if data["externalWebsite"]:
-            q.add_field(name="Spletna stran", value=data["externalWebsite"], inline=False)
+            q.add_field(name=labels["website"], value=data["externalWebsite"], inline=False)
 
         send_msg = await ctx.respond(embed=q)
         

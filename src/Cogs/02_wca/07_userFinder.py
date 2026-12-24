@@ -13,7 +13,7 @@ import src.db as db
 from src.hardstorage import *
 
 import src.wca_function as wca_function
-from src.guild_access import serbian_guild, shared_guild_ids
+from src.guild_access import guild_language, serbian_guild, shared_guild_ids
 
 COMP_URL = "https://www.worldcubeassociation.org/competitions/{}"
 REGISTERED_URL = "https://www.worldcubeassociation.org/api/v1/competitions/{}/registrations"
@@ -143,30 +143,6 @@ class userfinderCog(commands.Cog, name="compscanner command"):
         self.bot = bot
         self._last_weekly_run = None
         self.weekly_userfinder.start()
-
-    def _resolve_manual_language(self, guild_id):
-        if guild_id is None:
-            return "sl"
-
-        serbia = serbian_guild()
-        if serbia and guild_id == serbia.guild_id:
-            return "en"
-
-        for target in _load_weekly_targets():
-            channel = target.get("channel")
-            try:
-                channel = int(channel)
-            except (TypeError, ValueError):
-                continue
-
-            target_channel = self.bot.get_channel(channel)
-            if target_channel is None or target_channel.guild is None:
-                continue
-
-            if target_channel.guild.id == guild_id:
-                return str(target.get("language", "sl")).lower().strip() or "sl"
-
-        return "sl"
 
     @staticmethod
     def _fetch_registration_counts(competition_id):
@@ -377,7 +353,7 @@ class userfinderCog(commands.Cog, name="compscanner command"):
                 raise ValueError("WCA country list unavailable")
             if nat.upper() not in wca_function.COUNTRIES_DICT:
                 raise ValueError("unknown Userfinder country")
-            language = self._resolve_manual_language(ctx.guild_id)
+            language = guild_language(ctx.guild_id)
 
             start_date = (
                 dt.strptime(user_start_date, "%Y-%m-%d")

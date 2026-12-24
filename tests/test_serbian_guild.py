@@ -19,6 +19,7 @@ def guild_modules(config):
     settings = {
         2: [42],
         3: {"records_targets": [{"key": "si"}, {"key": "hr"}]},
+        5: {"announcer_channel": "51"},
         7: {"userfinder_targets": [{"key": "si"}, {"key": "hr-obavijesti"}]},
         8: {"primary_guild_id": "1", "croatian_guild_id": "2", "serbia": config},
     }
@@ -73,7 +74,6 @@ class SerbianGuildTests(unittest.TestCase):
         self.assertEqual(finder._load_weekly_targets()[-1], {
             "key": "rs", "guild_id": 3, "channel": 32, "country": "RS", "language": "en",
         })
-        self.assertEqual(object.__new__(finder.userfinderCog)._resolve_manual_language(3), "en")
         self.assertEqual(live.load_live_record_targets()[-1], {
             "key": "rs", "guild_id": 3, "channel": 31, "countries": ["RS"],
             "include_wr": False, "include_er": False,
@@ -128,6 +128,49 @@ class SerbianGuildTests(unittest.TestCase):
 
 
 class GuildCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_comp_labels_follow_guild_and_preserve_slovenian_dual(self):
+        module = guild_modules(CONFIG)["02_wca.02_competition"]
+        cog = module.compCog(Mock())
+        data = {
+            "id": "Test2026", "name": "Test 2026", "city": "Ljubljana", "country": "SI",
+            "date": {"from": "2026-12-01", "till": "2026-12-01", "numberOfDays": 1},
+            "events": ["333"], "organisers": [{"name": "A"}, {"name": "B"}],
+            "wcaDelegates": [{"name": "C"}], "venue": {"name": "Hall", "address": "Street"},
+            "externalWebsite": "https://example.org",
+        }
+        sl = ["Datum", "Discipline", "Organizatorja", "WCA delegat", "Prizorišče", "Spletna stran"]
+        en = ["Date", "Events", "Organizers", "WCA Delegate", "Venue", "Website"]
+        with (
+            patch.object(module.wca_function, "get_comp_data", return_value=(True, data)),
+            patch.object(module.wca_function, "load_countries"),
+        ):
+            for guild_id, labels in ((1, sl), (2, en), (3, en)):
+                ctx = SimpleNamespace(
+                    guild_id=guild_id, channel=SimpleNamespace(id=42),
+                    defer=AsyncMock(), respond=AsyncMock(),
+                )
+                await cog.comp.callback(cog, ctx, data["id"])
+                embed = ctx.respond.await_args.kwargs["embed"]
+                self.assertEqual([field.name for field in embed.fields], labels)
+                self.assertEqual(embed.fields[2].value, "A\nB")
+
+    async def test_manual_scanner_uses_guild_language_without_weekly_channel(self):
+        module = guild_modules(CONFIG)["02_wca.07_userFinder"]
+        cog = object.__new__(module.userfinderCog)
+        cog.bot = Mock(get_channel=Mock(return_value=None))
+        with (
+            patch.object(module.wca_function, "load_countries", return_value=True),
+            patch.object(module.wca_function, "COUNTRIES_DICT", {"SI": "Slovenia"}),
+            patch.object(module.wca_function, "find_by_date_range", return_value=[]),
+        ):
+            for guild_id, title in (
+                (1, "Iskalec tekmovanj"), (2, "Competition Scanner"), (3, "Comp Scanner"),
+            ):
+                ctx = SimpleNamespace(guild_id=guild_id, defer=AsyncMock(), respond=AsyncMock())
+                await cog.compscanner.callback(cog, ctx, "si - Slovenia")
+                self.assertEqual(ctx.respond.await_args.kwargs["embed"].title, title)
+        cog.bot.get_channel.assert_not_called()
+
     async def test_stale_ping_and_changewcaid_only_work_in_primary_guild(self):
         modules = guild_modules(CONFIG)
         ping = modules["00_basic.ping"]

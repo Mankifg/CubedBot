@@ -231,6 +231,7 @@ def load_userfinder():
         "src.db": types.ModuleType("src.db"),
         "src.guild_access": types.SimpleNamespace(
             shared_guild_ids=lambda: [1, 2], serbian_guild=lambda: None,
+            guild_language=lambda guild_id: "en" if guild_id in (2, 3) else "sl",
         ),
     }):
         spec.loader.exec_module(module)
